@@ -8,6 +8,7 @@ from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from datetime import datetime
 from itertools import accumulate, pairwise
+from operator import sub, truediv
 from typing import Any
 
 from .changes import FEWEST, Change, from_pieces, jumps_at, lasting_changes, least_jump
@@ -108,12 +109,29 @@ def _by_phase(values: Iterable[float], positions: Sequence[int], period: int) ->
     return phases
 
 
-def _without_season(values: Sequence[float], positions: Sequence[int], period: int) -> list[float]:
-    """The values without what is usual at their place in the cycle: the median over all cycles of the distance
-    from the mean of one whole cycle around the point, which neither a trend nor a change of level distorts."""
-    apart = [value - around for value, around in zip(values, _cycle_means(values, positions, period, positions))]
-    usual = {phase: quantile(sorted(some), 0.5) for phase, some in _by_phase(apart, positions, period).items()}
+def _rhythm(values: Sequence[float], positions: Sequence[int], period: int, whole: bool = False) -> tuple[dict[int, float], bool]:
+    """What is usual at each place in the cycle: the median over all cycles of the distance from the mean of one whole cycle
+    around the point, which neither a trend nor a change of level distorts. And whether it is the share of that mean instead,
+    as for a building whose rhythm grows and shrinks with what it uses: when shares leave much less at most points, and the
+    mean of a ``whole`` cycle, which only distances keep, is not what counts."""
+    around = _cycle_means(values, positions, period, positions)
+    usual = {phase: quantile(sorted(some), 0.5) for phase, some in _by_phase(map(sub, values, around), positions, period).items()}
+    if whole or len(values) < 8 * period or min(values) < 0 or min(around) <= 0:  # in a few cycles, a holiday passes for a change
+        return usual, False
+    shares = {phase: quantile(sorted(some), 0.5) for phase, some in _by_phase(map(truediv, values, around), positions, period).items()}
+    if min(shares.values()) <= 0.1 * mean(list(shares.values())):  # a place that brings next to nothing says nothing about the level
+        return usual, False
+    apart = sorted(abs(value - level - usual[position % period]) for value, level, position in zip(values, around, positions))
+    left = sorted(abs(value - level * shares[position % period]) for value, level, position in zip(values, around, positions))
+    return (shares, True) if quantile(left, 0.8) < 0.6 * quantile(apart, 0.8) else (usual, False)
+
+
+def _without_season(values: Sequence[float], positions: Sequence[int], period: int, whole: bool = False) -> list[float]:
+    """The values without what is usual at their place in the cycle; ``whole`` cycles keep their mean."""
+    usual, shares = _rhythm(values, positions, period, whole)
     middle = mean(list(usual.values()))
+    if shares:
+        return [value / usual[position % period] * middle for position, value in zip(positions, values)]
     return [value - usual[position % period] + middle for position, value in zip(positions, values)]
 
 
@@ -167,7 +185,8 @@ def _habits(values: Sequence[float], positions: Sequence[int], period: int, day:
     for i, position in enumerate(positions):
         phases.setdefault(position % period, []).append(i)
         days.setdefault((position - positions[0]) // day, []).append(i)
-    off = [value - around for value, around in zip(values, _cycle_means(values, positions, period, positions))]
+    around, (usual_share, shares) = _cycle_means(values, positions, period, positions), _rhythm(values, positions, period)
+    off = [value - (level * usual_share[position % period] if shares else level) for value, level, position in zip(values, around, positions)]
     wide = 0.5 * 1.4826 * mad(sorted(off))
     limits = [0.0] * len(off)
     for same in phases.values():
@@ -314,7 +333,7 @@ def _with_habits(
     steady = _without_season(calm, positions, period)
     strange = unusual(steady, habits)
     odd = {i for _, _, event in strange for i in event}
-    by_hour = steady if period == day else _without_season(calm, positions, day)
+    by_hour = steady if period == day else _without_season(calm, positions, day, True)
     without = _means_of_days(by_hour, week // day, days, odd)
     levels = _means_of_days([y + habits.get(i, 0.0) for i, y in enumerate(by_hour)], week // day, days, odd)
     brought = [mean([habits.get(i, 0.0) for i in some]) for some in days.values()]
@@ -323,6 +342,17 @@ def _with_habits(
     if not _one_sided(brought, [change for change, _, _ in figures], span):
         return None
     return [y + habits.get(i, 0.0) for i, y in enumerate(steady)], strange, levels, figures
+
+
+def _to_the_day(figures: Sequence[tuple[Change, float, float]], spots: list[int], single: Sequence[int], positions: Sequence[int],
+                reach: int) -> None:
+    """Whole weeks tell that something lasts, ``single`` days on which of them it began. So the first points of the weeks in
+    ``spots`` at which the ``figures`` have a change of level become the only such day within ``reach``, if all stay in order."""
+    begun = [spots[change.at] for change, _, _ in figures]
+    for k, (change, _, _) in enumerate(figures):
+        near = [i for i in single if abs(positions[i] - positions[begun[k]]) <= reach]
+        if change.kind == "level" and len(near) == 1 and (not k or begun[k - 1] < near[0]) and near[0] < min(begun[k + 1 :], default=len(positions)):
+            begun[k] = spots[change.at] = near[0]
 
 
 def _hours(values: Sequence[float], positions: Sequence[int], day: int, sides: Iterable[Sequence[int]], size: float) -> tuple[int, int] | None:
@@ -609,7 +639,7 @@ def profile_series(
     # whole days are compared where the rhythm is a week, in which a holiday looks like a change of level, where most hours are
     # at rest, and where something runs at some hours from one day on
     levels = (_levels_of_days(ys, positions, week, days.values(), rest, size) if mostly_at_rest
-              else _means_of_days(_without_season(ys, positions, day), week // day, days, ()) if day < week == period else [])
+              else _means_of_days(_without_season(ys, positions, day, True), week // day, days, ()) if day < week == period else [])
     left, plain, spots = picked(xs), picked(adjusted), moving
     span = max(10, period or 0, n // 20)  # the points on each side that tell the levels before and after
     if len(levels) >= 12:
@@ -627,7 +657,9 @@ def profile_series(
             told = _with_habits(xs, ys, positions, (period, day, week), days, habits, unusual, sensitivity, size, slight, out["digits"])
     if told:
         adjusted, strange, levels, figures = told
+        single = [spots[change.at] for change in lasting if change.kind == "level"] if names.get(day) != "day" else []
         left, plain, spots, span = [xs[i] for i, _ in levels], [level for _, level in levels], [i for i, _ in levels], max(10, len(levels) // 20)
+        _to_the_day(figures, spots, single, positions, 2 * day)
     elif habits:  # usual at their hours, when a change of whole days has them on one side
         brought = [mean([habits.get(i, 0.0) for i in first_of[spot]]) for spot in spots] if len(levels) >= 12 else []
         if brought and _one_sided(brought, [change for change, _, _ in figures], span):

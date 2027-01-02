@@ -542,7 +542,7 @@ def datetimes(values: Sequence[Any], day_first: bool | None = None) -> tuple[lis
         else:
             parsed.append(None if is_missing(value) else to_datetime(value))
     share = sum(1 for m in parsed if m is not None) / len(present)
-    if len({m.tzinfo for m in parsed if m is not None}) > 1:
+    if len({zone(m) for m in parsed if m is not None}) > 1:  # pytz has an object for each offset of a zone
         parsed = [None if m is None else (m.replace(tzinfo=timezone.utc) if m.tzinfo is None
                                           else m.astimezone(timezone.utc)) for m in parsed]
     return parsed, share

@@ -204,3 +204,15 @@ def test_days_that_are_alike_are_told_in_short():
     assert profile["usual"]["day"]["means"]["00:00"] == 0 and ends(profile["usual"]["day"]["means"])[0] == "12:00"
     profile["usual"]["week"] = {"mean_of": "whole days", "without": [], "means": {day: 1.6 + i / 100 for i, day in enumerate(DAYS)}}
     assert "Usual week (mean of whole days): highest Sun 1.66, lowest Mon 1.6." in _lines(profile, "roof")
+
+
+def test_a_zone_with_a_tzinfo_for_each_offset_is_one_zone():
+    """As pytz has them, and with it the data frames of pandas 2."""
+    class Part(Warsaw):
+        key = "Europe/Warsaw"
+
+    utc = [datetime(2025, 10, 19, tzinfo=timezone.utc) + timedelta(hours=i) for i in range(24 * 21)]
+    times = [t.astimezone(here) for t, here in zip(utc, [Part()] * 169 + [Part()] * 335)]
+    profile = profile_series([5.0 * (t.hour == 9) + t.hour / 100 for t in times], times)
+    assert ends(profile["usual"]["day"]["means"]) == ("09:00", "00:00") and profile["anomalies"] == []
+    assert "2025-10-19 02:00 to 2025-11-09 Europe/Warsaw, every hour." in digest_series([1.0] * 504, times)

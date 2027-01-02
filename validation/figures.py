@@ -599,24 +599,26 @@ def series_figures(values: Sequence[float], times: Sequence[datetime] | None, te
             brought = pd.Series(found)[days.index].groupby(days["first"]).mean()[of_days.index].to_numpy()
             some, near = np.abs(brought[brought != 0]), max(10, len(of_days) // 20)
             at = [0, *(int(np.searchsorted(of_days.index, i)) for i, *_ in changes), len(of_days)]
+            weeks = (0,) if dates is not None else (0, -1, 1, -2)  # a change told on one day of a week is one of whole weeks nearby
             return len(some) > 0 and any(
                 kind == "level" and abs(brought[i:min(after, i + near)].mean() - brought[max(before, i - near):i].mean()) >= (0.5 - 1e-9) * some.mean()
-                for before, i, after, (_, kind, *_) in zip(at, at[1:], at[2:], changes))
+                for before, place_of, after, (_, kind, *_) in zip(at, at[1:], at[2:], changes)
+                for i in (place_of + k for k in weeks) if before < i < after)
 
         # something that begins to run is told by the means of whole days; more of the same at the usual hours, when the
         # others are at rest, by what these hours usually bring
         more_of_it = at_rest and 2 * (resting[found != 0] < 0.2).sum() > (found != 0).sum()
         of_days = pd.Series(dtype=float)
-        if found.any() and not more_of_it and said and all((days["first"] == i).any() for i, *_ in changes):  # each at the start of a day
+        if found.any() and not more_of_it and said and (dates is None or all((days["first"] == i).any() for i, *_ in changes)):  # each at the start of a day
             for event in _events(_scores(x, _without_season(y - found, place, period), found != 0, place % day), period):
                 odd[event] = True
-            of_days = _means_of_days(_without_season(y - found, place, day) + found, day, week, days, odd)
+            of_days = _means_of_days(_without_season(y - found, place, day, period != day) + found, day, week, days, odd)
             if tells(of_days):
                 habits, plain = found, _without_season(y - found, place, period) + found
             else:
                 of_days = pd.Series(dtype=float)
         if not habits.any() and (at_rest or day < week == period):
-            of_days = _levels_of_days(y, place, week, days) if at_rest else _means_of_days(_without_season(y, place, day), day, week, days, np.zeros(n, bool))
+            of_days = _levels_of_days(y, place, week, days) if at_rest else _means_of_days(_without_season(y, place, day, True), day, week, days, np.zeros(n, bool))
             if len(of_days) >= 12 and tells(of_days):
                 habits = found
         if len(of_days) >= 12:
@@ -875,9 +877,26 @@ def _whole_cycles(y: np.ndarray[Any, Any], place: np.ndarray[Any, Any], window: 
     return np.asarray((whole["sum"] / whole["count"]).to_numpy()[np.maximum(there[0], np.minimum(place - window // 2, there[-1] + 1 - window)) + window - 1])
 
 
-def _without_season(y: np.ndarray[Any, Any], place: np.ndarray[Any, Any], period: int) -> np.ndarray[Any, Any]:
+def _shares(y: np.ndarray[Any, Any], place: np.ndarray[Any, Any], period: int) -> pd.Series[float] | None:
+    """What is usual at a place in the cycle as a share of the mean of the whole cycle around the point. Only in eight
+    cycles or more of values that are not below zero, when every place has more than a tenth of the usual share, and when
+    four of five points stay within less than six tenths of what distances from that mean leave."""
+    around, phase = _whole_cycles(y, place, period), place % period
+    if len(y) < 8 * period or y.min() < 0 or around.min() <= 0:
+        return None
+    shares, usual = (pd.Series(some).groupby(phase).median() for some in (y / around, y - around))
+    if shares.min() <= 0.1 * shares.mean():
+        return None
+    left, apart = np.abs(y - around * shares.loc[phase].to_numpy()), np.abs(y - around - usual.loc[phase].to_numpy())
+    return shares if np.quantile(left, 0.8) < 0.6 * np.quantile(apart, 0.8) else None
+
+
+def _without_season(y: np.ndarray[Any, Any], place: np.ndarray[Any, Any], period: int, whole: bool = False) -> np.ndarray[Any, Any]:
     """What is usual at a place in the cycle: the median over all cycles of the distance from the mean of the whole
-    cycle around the point."""
+    cycle around the point, or of its share of that mean, unless ``whole`` cycles have to keep their mean."""
+    shares = None if whole else _shares(y, place, period)
+    if shares is not None:
+        return np.asarray(y / shares.loc[place % period].to_numpy() * shares.mean())
     usual = pd.Series(y - _whole_cycles(y, place, period)).groupby(place % period).median()
     return y - usual.loc[place % period].to_numpy() + usual.mean()
 
@@ -960,7 +979,9 @@ def _habits(y: np.ndarray[Any, Any], place: np.ndarray[Any, Any], period: int, d
     the next, and half of what the values usually lie apart. The usual is the median of the first nine tenths, and of two
     values in the middle, it is the one that is there first. The distances of a day are those from their (lower) median.
     ``resting`` marks the points that rest at an hour at which most points rest: these are never far."""
-    apart, slight = pd.Series(y - _whole_cycles(y, place, period)), 1e-9 * float(np.abs(y).max())
+    shares = _shares(y, place, period)
+    due = _whole_cycles(y, place, period) * (1 if shares is None else shares.loc[place % period].to_numpy())
+    apart, slight = pd.Series(y - due), 1e-9 * float(np.abs(y).max())
     hours = apart.groupby(place % period)
 
     def usual(some: pd.Series[float]) -> float:

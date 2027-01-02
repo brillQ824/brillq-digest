@@ -20,14 +20,14 @@ The `main` branch and the latest release.
 - text in a cell or a column name that is active in a report or in the terminal;
 - a table or series of moderate size that takes minutes instead of seconds.
 
-In every brillQ library also: a report page that runs a script or loads something, input that reaches the terminal as a control sequence, and a small input that keeps the tool busy without end or fills the memory.
+In every brillQ library also: a report page that runs a script or loads something, a report written over a file that is not an earlier report, input that reaches the terminal as a control sequence, and a small input that keeps the tool busy without end or fills the memory.
 
 ## What it touches
 
 | | |
 |---|---|
 | Network | none. With `--tokens` and the name of an encoding or a model, the package `tiktoken` downloads the table of the encoding once from OpenAI; it sends no text |
-| Files | reads the file you name, and the `tokenizer.json` if you name one; writes the report you ask for |
+| Files | reads the file you name, and the `tokenizer.json` if you name one; writes the report you ask for (never over a file that is not an earlier report) |
 | Programs | none |
 | Environment | `NO_COLOR`, `FORCE_COLOR`, `CLICOLOR_FORCE` and `TERM` for the colours, `BRILLQ_DEBUG` to show full errors |
 | Data run as code | never: no `eval`, `exec` or `pickle` |
