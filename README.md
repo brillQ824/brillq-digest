@@ -10,6 +10,7 @@
 <p align="center"><b>A 120,000-token table in under 500 tokens, with every number computed, not guessed.</b></p>
 
 <p align="center">
+  <a href="https://pypi.org/project/brillq-digest/"><img alt="Version on PyPI" src="https://img.shields.io/pypi/v/brillq-digest?style=flat-square&label=PyPI&labelColor=2A2F35&color=C9971C&logo=pypi&logoColor=white"></a>
   <a href="https://github.com/brillQ-today/brillq-digest/actions/workflows/ci.yml"><img alt="Status of the tests on Linux, macOS and Windows" src="https://img.shields.io/github/actions/workflow/status/brillQ-today/brillq-digest/ci.yml?branch=main&style=flat-square&labelColor=2A2F35&logo=github&logoColor=white&label=tests%20on%20Linux%20%C2%B7%20macOS%20%C2%B7%20Windows"></a>
   <a href="https://github.com/brillQ-today/brillq-digest/tree/coverage"><img alt="Share of the code that the tests run" src="https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FbrillQ-today%2Fbrillq-digest%2Fcoverage%2Fbadge.json&style=flat-square&labelColor=2A2F35"></a>
   <a href="validation/README.md"><img alt="Status of the measurement on data made by others" src="https://img.shields.io/github/actions/workflow/status/brillQ-today/brillq-digest/validation.yml?branch=main&style=flat-square&labelColor=2A2F35&logo=github&logoColor=white&label=measured%20on%20data%20of%20others"></a>
@@ -48,7 +49,7 @@
 ## 🚀 Quick start
 
 ```bash
-pip install git+https://github.com/brillQ-today/brillq-digest
+pip install brillq-digest
 brillq-digest demo
 ```
 
@@ -207,13 +208,13 @@ The last two lines go as soon as you answer them: `--decimal ,` and `--day-first
 ## 📦 Install
 
 ```bash
-pip install git+https://github.com/brillQ-today/brillq-digest
+pip install brillq-digest
 ```
 
 Python 3.10 or newer, no dependencies. Data frames of pandas, Polars and Arrow are accepted but not required. To count tokens with a real tokenizer, install `tiktoken` as well; the extra `brillq-digest[tokens]` asks for the same:
 
 ```bash
-pip install git+https://github.com/brillQ-today/brillq-digest tiktoken
+pip install brillq-digest tiktoken
 ```
 
 Run `brillq-digest` without arguments for an overview and `brillq-digest --help` for every option. Output is coloured on a terminal (set `NO_COLOR=1` to switch that off). Wrong input gets a one-line message and exit code 2, not a traceback.

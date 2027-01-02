@@ -2,7 +2,7 @@
 name: brillq-digest
 description: Summarize large tables (CSV or JSON) and time series exactly and compactly with the brillq-digest command before reasoning about them. Use when a data file is too large to read, when asked about trends, outliers, seasonality or distributions in data, or before putting data into a prompt.
 license: Apache-2.0
-compatibility: Requires Python 3.10+ and the brillq-digest package (pip install git+https://github.com/brillQ-today/brillq-digest).
+compatibility: Requires Python 3.10+ and the brillq-digest package (pip install brillq-digest).
 ---
 
 # Reading data through a digest
