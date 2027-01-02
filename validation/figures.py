@@ -487,7 +487,7 @@ def series_figures(values: Sequence[float], times: Sequence[datetime] | None, te
     def places(at: str) -> list[int]:
         return [int(at[1:])] if stamps is None else [int(i) for i in np.flatnonzero(stamps == pd.Timestamp(at))]
 
-    place = np.arange(n)  # on a grid of equal steps, when the times have one
+    place, equal = np.arange(n), False  # on a grid of equal steps, when the times have one
     lengths, counts = np.unique(np.diff(x)[np.diff(x) > 0], return_counts=True)
     usual_step = float(lengths[counts.argmax()])  # in days, or in points without times
     lines = {line.split(":", 1)[0].split(" of the ")[0].split(" (")[0]: line for line in text.split("\n")[1:]}
@@ -504,8 +504,8 @@ def series_figures(values: Sequence[float], times: Sequence[datetime] | None, te
         if absent := r.take(r" \((\d+) points? missing\)"):
             r.count("points missing", absent[1], grid[-1] + 1 - len(np.unique(grid)))
         repeated = r.take(r", (\d+) repeated times?")
-        if not repeated:
-            place = grid
+        if not repeated or 10 * int(repeated[1]) <= n:  # an hour that the clock shows twice in autumn
+            place, equal = grid, bool(step) and not step[3]
         r.count("repeated times", repeated[1] if repeated else "0", int((np.diff(x) == 0).sum()))
     r.need(r"\.")
     r.end()
@@ -541,32 +541,32 @@ def series_figures(values: Sequence[float], times: Sequence[datetime] | None, te
         slope, long = _median_slope(at, some), at[-1] - at[0]
         r.number(kind, printed, slope * unit if abs(slope) * long > 1e-9 * size else 0.0, size * unit / max(long, 1e-9))
 
-    changes: list[tuple[int, str, str, str, str]] = []
+    changes: list[tuple[int, str, str, str, str, str, str]] = []
     said = ""  # what the levels are of
     for kind, title in (("level", "Level shifts"), ("trend", f"Trend changes (per {pace})")):
         if line := lines.pop(title.split(" (")[0], None):
             r.start(line)
             r.need(re.escape(title))
-            if kind == "level" and (whole := r.take(r" \(mean of whole \w+\)")):
-                said = whole[0]
+            if kind == "level":
+                said = r.need(r" \(mean of (.+?)\)")[1]
             r.need(": ")
-            while change := r.need(rf"at ({AT}) ({NUMBER}) -> ({NUMBER})(?: \(most of it at (\d\d:\d\d(?: to \d\d:\d\d)?)\))?"):
-                changes.append((places(change[1])[0], kind, change[2], change[3], change[4] or ""))
+            while change := r.need(rf"at ({AT}) ({NUMBER})(?: \(of (\d+ \w+)\))? -> ({NUMBER})(?: \(of (\d+ \w+)\))?(?: \(most of it at (\d\d:\d\d(?: to \d\d:\d\d)?)\))?"):
+                changes.append((places(change[1])[0], kind, change[2], change[4], change[6] or "", change[3] or "", change[5] or ""))
                 if not r.take("; "):
                     break
             r.need(r"\.")
             r.end()
     changes.sort()
 
-    # Lasting changes are those without the unchanging stretches in the middle. They are those of whole days where most
-    # hours are at rest, and where only some hours change: then many more days have such hours on one side of a change,
-    # and they are no anomalies.
+    # Lasting changes are those without the unchanging stretches in the middle. They are those of whole days where the
+    # rhythm is a week, where most hours are at rest, and where only some hours change: then many more days have such
+    # hours on one side of a change, and they are no anomalies.
     still, moving = _standing_still(y), np.ones(n, bool)
     for a, b in still:
         moving[a : b + 1] = a == 0 or b == n - 1
     rounds = bool(period) and place[-1] >= 3 * (period or 0) - 1
-    spots, heights, span = np.flatnonzero(moving), plain[moving], max(10, period or 0, n // 20)
-    habits, odd, days, dates, title_of, day = np.zeros(n), np.zeros(n, bool), pd.DataFrame(), None, "", 1
+    spots, heights = np.flatnonzero(moving), plain[moving]
+    habits, odd, dates, day = np.zeros(n), np.zeros(n, bool), None, 1
     if period:
         day, week, dates = _calendar(period, stamps if name else None, usual_step, n)
         days = _days(place, day, dates, moving)
@@ -587,37 +587,27 @@ def series_figures(values: Sequence[float], times: Sequence[datetime] | None, te
                 kind == "level" and abs(brought[i:min(after, i + near)].mean() - brought[max(before, i - near):i].mean()) >= (0.5 - 1e-9) * some.mean()
                 for before, i, after, (_, kind, *_) in zip(at, at[1:], at[2:], changes))
 
-        def fits(of_days: pd.Series[float]) -> bool:
-            """Whether the levels that are told are those of these days. Which days the library compared follows from the
-            changes that it found, and this check does not look for changes itself."""
-            near, levels = max(10, len(of_days) // 20), of_days.to_numpy()
-            at = [0, *(int(np.searchsorted(of_days.index, i)) for i, *_ in changes), len(of_days)]
-            sides = [(told, side) for before, i, after, (_, kind, *printed) in zip(at, at[1:], at[2:], changes) if kind == "level"
-                     for told, side in ((printed[0], levels[max(before, i - near):i]), (printed[1], levels[i:min(after, i + near)]))]
-            return all(len(side) > 0 and same(told, _level(side)[0], size, digits) for told, side in sides)
-
         # something that begins to run is told by the means of whole days; more of the same at the usual hours, when the
         # others are at rest, by what these hours usually bring
         more_of_it = at_rest and 2 * (resting[found != 0] < 0.2).sum() > (found != 0).sum()
         of_days = pd.Series(dtype=float)
-        if found.any() and not more_of_it and said:
-            for event in _events(_scores(x, _without_season(y - found, place, period), found != 0), period):
+        if found.any() and not more_of_it and said and all((days["first"] == i).any() for i, *_ in changes):  # each at the start of a day
+            for event in _events(_scores(x, _without_season(y - found, place, period), found != 0, place % day), period):
                 odd[event] = True
             of_days = _means_of_days(_without_season(y - found, place, day) + found, day, week, days, odd)
-            if tells(of_days) and fits(of_days):
+            if tells(of_days):
                 habits, plain = found, _without_season(y - found, place, period) + found
             else:
                 of_days = pd.Series(dtype=float)
-        if at_rest and not habits.any():
-            of_days = _levels_of_days(y, place, week, days)
+        if not habits.any() and (at_rest or day < week == period):
+            of_days = _levels_of_days(y, place, week, days) if at_rest else _means_of_days(_without_season(y, place, day), day, week, days, np.zeros(n, bool))
             if len(of_days) >= 12 and tells(of_days):
                 habits = found
         if len(of_days) >= 12:
-            spots, heights, span = of_days.index.to_numpy(), of_days.to_numpy(), max(10, len(of_days) // 20)
-            title_of = f" (mean of whole {'day' if dates is not None else name or 'cycle'}s)"
+            spots, heights = of_days.index.to_numpy(), of_days.to_numpy()
 
     # the curve of the series leaves anomalies out
-    z = _scores(x, _without_season(y - habits, place, period or 1) if habits.any() else plain if rounds else y, habits != 0)
+    z = _scores(x, _without_season(y - habits, place, period or 1) if habits.any() else plain if rounds else y, habits != 0, place % day if rounds else 0 * place)
     events, odd = _events(z, period), np.zeros(n, bool)
     for event in events:
         odd[event] = True
@@ -636,12 +626,20 @@ def series_figures(values: Sequence[float], times: Sequence[datetime] | None, te
     else:
         window = 2 * max(6, min(n // 50, 5000)) + 1
         curve, curve_of = pd.Series(y).rolling(window, center=True, min_periods=1).median().to_numpy(), f"the rolling median over {window} points"
+    if stamps is not None and period and name:
+        slope = _median_slope(x[inner], curve[inner])
+        flat = pd.IntervalIndex.from_arrays(*still.T, closed="both").get_indexer(np.arange(n)) >= 0 if len(still) else np.zeros(n, bool)
+        _usual_times(r, lines, name, pd.DataFrame({"x": x, "y": y, "odd": odd & rounds, "flat": flat}, index=stamps), usual_step, slope, size, digits)
 
     if line := lines.pop("Trend", None):
         r.start(line)
         trend = r.need(rf"Trend: (rising|falling|flat) \(robust slope ({NUMBER}) per {pace}(?:, last (tenth|\d+ points) vs first (tenth|\d+) ([+-]\d+\.\d)%)?\)\.")
         r.end()
         robust_slope("robust slope", trend[2], x[inner], (curve if period else y)[inner])
+        moved, wide = _median_slope(x[inner], (curve if period else y)[inner]) * (x[-1] - x[0]), float(plain.std(ddof=1)) or 1.0
+        apart = abs(moved) / wide  # a move of half a standard deviation, that of the values without their rhythm
+        r.note("direction of the trend", trend[1], f"a move of {moved / wide:.3f} standard deviations",
+               abs(apart - 0.5) < 1e-6 or trend[1] == ("flat" if apart < 0.5 else "rising" if moved > 0 else "falling"))
         if trend[5]:
             r.note("points at the ends", trend[3], part, (trend[3], trend[4]) == ((f"{part} points", str(part)) if period else ("tenth", "tenth")))
             _change(r, "last tenth vs first tenth", trend[5], y[-part:].mean(), y[:part].mean())
@@ -667,29 +665,17 @@ def series_figures(values: Sequence[float], times: Sequence[datetime] | None, te
     else:
         r.count("number of unchanging stretches", "0", len(still))
 
-    if any(kind == "level" for _, kind, *_ in changes):
-        r.note("what the levels are of", said, title_of, said == title_of)
     at = [0, *(int(np.searchsorted(spots, i)) for i, *_ in changes), len(spots)]
     for before, i, after, (_, kind, *printed) in zip(at, at[1:], at[2:], changes):
         if kind == "trend":  # the median slope of all points up to the next change
             robust_slope("slope before a change of trend", printed[0], x[spots[before:i]], heights[before:i])
             robust_slope("slope after a change of trend", printed[1], x[spots[i:after]], heights[i:after])
-            continue
-        levels, around = [], []
-        for side, text_of, some in (("before", printed[0], heights[max(before, i - span):i]), ("after", printed[1], heights[i:min(after, i + span)])):
-            level, apart_from_it = _level(some)
-            levels.append(level)
-            around.extend(apart_from_it)
-            r.number(f"level {side} a shift", text_of, level, size, digits)
-        apart, wide = abs(levels[1] - levels[0]), float(np.sqrt(np.square(around).mean()))
-        r.note("a shift that shows in its levels", f"{printed[0]} -> {printed[1]}", f"{apart:.4g}, and the spread is {wide:.4g}",
-               printed[0] != printed[1] and apart >= (1 - 1e-6) * max(0.1 * wide, 0.01 * spread_of(y)))
-        if habits.any() and dates is not None and stamps is not None:
-            sides = [days[days["first"].isin(some) & ~odd[days.index]] for some in (spots[max(before, i - span):i], spots[i:min(after, i + span)])]
-            hours_of = _hours_of_a_change(y, place, stamps, day, *sides)
-            r.note("hours of a shift", printed[2], hours_of, printed[2] == hours_of)
-        elif kind == "level":
-            r.note("hours of a shift", printed[2], "", not printed[2])
+    if said:
+        apart = np.sort(np.diff(x)[np.diff(x) > 0])
+        days = None if stamps is None else (place * usual_step, usual_step) if equal else (x, float(apart[len(apart) // 2]))
+        cycle = (name or "cycle", place.astype(float), 1.0, float(period), max(1, max(10, n // 20) // period)) if period else None
+        first = equal and period is not None and period * usual_step > 7
+        _beside_the_shifts(r, said, changes, y, days, cycle, first, moving, odd, size, digits, place, (stamps, day) if habits.any() and dates is not None else None)
 
     if line := lines.pop("Anomalies", None):
         strongest = {int(i) for e in events for i in e[np.isclose(np.abs(z[e]), np.abs(z[e]).max(), rtol=1e-9, atol=0)]}
@@ -737,6 +723,111 @@ def series_figures(values: Sequence[float], times: Sequence[datetime] | None, te
     return r.found
 
 
+def _beside_the_shifts(r: Reader, said: str, changes: list[tuple[int, str, str, str, str, str, str]], y: np.ndarray[Any, Any],
+                       days: tuple[np.ndarray[Any, Any], float] | None, cycle: tuple[str, np.ndarray[Any, Any], float, float, int] | None, first: bool,
+                       moving: np.ndarray[Any, Any], odd: np.ndarray[Any, Any], size: float, digits: int, place: np.ndarray[Any, Any],
+                       clock: tuple[pd.DatetimeIndex, int] | None) -> None:
+    """The levels before and after each shift are plain means of the values next to it, up to the next change: of whole weeks,
+    as many as make a twentieth of the series, one to four; where none fits, of whole days; then of whole cycles of the
+    rhythm, which come ``first`` when they are longer than a week; and at last of a twentieth of the points. ``days`` holds
+    the days since the start and the usual step, ``cycle`` what belongs to the rhythm. A stretch between two changes that
+    holds four of these or fewer has one level. A unit is whole with nine tenths of its usual number of points, those of a
+    standing meter not counted. Wrong readings are left out: anomalies farther from all other values than these are from
+    each other."""
+    n, most, units = len(y), max(10, len(y) // 20), []
+    if days and days[1] < 6.95:
+        units.append(("week", *days, 7.0, min(4, max(1, int(days[0][-1] / 140)))))
+    if days and days[1] < 1.005:
+        units.append(("day", *days, 1.0, 6))
+    if cycle and cycle[0] not in ("day", "week"):
+        units.insert(0 if first else len(units), cycle)
+
+    def next_to(a: int, b: int, ahead: bool) -> tuple[np.ndarray[Any, Any], str, int, bool]:
+        inner = a > 0 and b < n
+        for unit, axis, step, length, count in units:
+            start, stop = axis[a], axis[b] if b < n else axis[-1] + step
+            fits = int((stop - start) / length + 1e-6)
+            far = (axis[a:b] - start) / length if ahead else (stop - axis[a:b]) / length
+            number = (np.floor(far + 1e-6) if ahead else np.ceil(far - 1e-6) - 1).astype(int)  # in which of the units a point is
+            usual = pd.Series(np.floor((axis - axis[0]) / length + 1e-9)).value_counts().median()
+            held = np.bincount(number[moving[a:b]], minlength=fits + 1)[: fits if inner and fits <= max(count, 4) else min(fits, count)]
+            taken = len(held) if (held >= 0.9 * usual).all() else int((held < 0.9 * usual).argmax())
+            if taken:
+                return np.arange(a, b)[number < taken], unit, taken, inner and fits <= max(count, 4)
+        return np.arange(a, b)[:most] if ahead else np.arange(a, b)[-most:], "point", min(b - a, most), inner and b - a <= most
+
+    usual_ones = y[~odd]
+    wide = np.ptp(usual_ones)
+    wrong = odd & ((y < usual_ones.min() - wide) | (y > usual_ones.max() + wide))
+    ends = [0, *(i for i, *_ in changes), n]
+    shifts = []
+    for k, (before, i, after, change) in enumerate(zip(ends, ends[1:], ends[2:], changes)):
+        if change[1] == "level":
+            level_before, level_after = next_to(before, i, False), next_to(i, after, True)
+            if k and (one := next_to(before, i, True))[3]:
+                level_before = one
+            shifts.append((change, level_before, level_after))
+    sides = [side for _, *both in shifts for side in both]
+    counts = pd.Series([unit for _, unit, *_ in sides]).value_counts()
+    order = ["year", "month", "week", "day", "hour", "cycle", "point"]
+    main = min(counts[counts == counts.max()].index, key=order.index)
+    numbers = [count for _, unit, count, _ in sides if unit == "point"]
+    called = f"whole {main}s" if main != "point" else f"{'up to ' if len(set(numbers)) > 1 else ''}{max(numbers)} points"
+    called += " without outliers" if any(wrong[at].any() for at, *_ in sides) else ""
+    r.note("what the levels are of", said, called, said == called)
+    for (_, _, *printed), *both in shifts:
+        kept = [at[~wrong[at]] if (~wrong[at]).any() else at for at, *_ in both]
+        means = [float(y[at].mean()) for at in kept]
+        for side, text_of, of, mean, (_, unit, count, _) in zip(("before", "after"), printed[:2], printed[3:], means, both):
+            r.number(f"level {side} a shift", text_of, mean, size, digits)
+            expected = "" if unit == main else f"{count} {unit}{'s' * (count != 1)}"
+            r.note("what a level is of", of, expected, of == expected)
+        r.note("a shift that shows in its levels", f"{printed[0]} -> {printed[1]}", f"{abs(means[1] - means[0]):.4g}",
+               printed[0] != printed[1] and abs(means[1] - means[0]) >= (1 - 1e-6) * 0.01 * spread_of(y))
+        hours = _hours_of_a_change(y, place, *clock, *kept) if clock and {unit for _, unit, *_ in both} <= {"week", "day"} else ""
+        r.note("hours of a shift", printed[2], hours, printed[2] == hours)
+
+
+def _usual_times(r: Reader, lines: dict[str, str], rhythm: str, rows: pd.DataFrame, step: float, slope: float, size: float, digits: int) -> None:
+    """The usual day, week and year: plain means of the values at each hour, on each day of the week, in each month. Anomalies
+    and unchanging stretches are left out, for the week also the days that hold less than nine tenths of the usual number
+    of points. The trend is taken out when it moves one of the means by more than a twentieth of the range of all."""
+    left, dates = rows[~rows["odd"] & ~rows["flat"]], rows.index.normalize()
+    sizes = left.groupby(left.index.normalize())["y"].transform("size")
+    whole = left[sizes > 0.9 * rows.groupby(dates).size().median()]
+    days, hourly = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"], rhythm in ("day", "week") and step < 0.8
+    months = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    for title, due, of, some, called in (("Usual day", hourly, "each hour", left, left.index.strftime("%H:00")),
+                                         ("Usual week", rhythm == "week", "whole days" if hourly else "each day", whole, whole.index.day_of_week.map(days.__getitem__)),
+                                         ("Usual year", rhythm == "year", "each month", left, left.index.month.map(lambda month: months[month - 1]))):
+        if not (line := lines.pop(title, None)):
+            continue
+        means = some[["x", "y"]].groupby(called).mean()
+        usual, risen = means["y"], slope * (means["x"] - rows["x"].mean())
+        without = [what for what, some in (("anomalies", rows["odd"]), ("unchanging values", rows["flat"])) if some.any()]
+        if 20 * risen.abs().max() > usual.max() - usual.min() > 0:
+            usual, without = usual - risen, [*without, "the trend"]
+        r.start(line)
+        said = r.need(rf"{title} \(mean of (.+?)(?:, (\d+) key points)?\): ")
+        expected = of + (f" without {', '.join(without[:-1])}{' and ' * (len(without) > 1)}{without[-1]}" if without else "")
+        r.note("what the usual times are of", said[1], expected if due else "nothing", due and said[1] == expected)
+        told = {}
+        if ends := r.take(rf"highest (\S+) ({NUMBER}), lowest (\S+) ({NUMBER})\."):
+            told = {ends[1]: ends[2], ends[3]: ends[4]}
+            r.note("highest and lowest usual time", f"{ends[1]}, {ends[3]}", f"{usual.idxmax()}, {usual.idxmin()}",
+                   max(usual.max() - usual[ends[1]], usual[ends[3]] - usual.min()) <= 1e-12 * size)
+        else:
+            while point := r.take(rf"(\S+) ({NUMBER})(?:, |\.$)"):
+                told[point[1]] = point[2]
+            r.count("number of usual times", said[2] or str(len(usual)), len(told))
+            at = usual[list(told)]
+            r.note("highest and lowest among the usual times", ", ".join(told), f"{usual.idxmax()}, {usual.idxmin()}",
+                   max(usual.max() - at.max(), at.min() - usual.min()) <= 1e-12 * size)
+        r.end()
+        for at_time, printed in told.items():
+            r.number(title.lower(), printed, float(usual[at_time]), size, digits)
+
+
 def _grid(stamps: pd.DatetimeIndex, size: float, unit: str) -> np.ndarray[Any, Any]:
     """The place of every time on a grid of equal steps, so that gaps keep their length. Months and years are
     counted in the calendar."""
@@ -760,21 +851,12 @@ def _pulled_in(values: np.ndarray[Any, Any], reach: float) -> np.ndarray[Any, An
     return np.clip(values, np.median(values) - reach, np.median(values) + reach)
 
 
-def _level(some: np.ndarray[Any, Any]) -> tuple[float, np.ndarray[Any, Any]]:
-    """The mean of the values, those far from their median pulled in, and how far each of them lies from it. Where most
-    are the same, far is what nine of ten stay within."""
-    far = np.abs(some - np.median(some))
-    alike = np.median(far) <= 1e-9 * max(abs(np.median(some)), far.max())
-    pulled = _pulled_in(some, 4 * float(np.quantile(far, 0.9, method="lower") / 1.645 if alike else 1.4826 * np.median(far)))
-    return float(pulled.mean()), pulled - pulled.mean()
-
-
 def _whole_cycles(y: np.ndarray[Any, Any], place: np.ndarray[Any, Any], window: int) -> np.ndarray[Any, Any]:
     """The mean of the window around each point. At the ends that is the first or the last whole one of the values that
     are there."""
     there = place[~np.isnan(y)]
-    until = pd.Series(y, index=place).reindex(range(place[-1] + 1)).rolling(window, min_periods=1).mean().to_numpy()
-    return np.asarray(until[np.maximum(there[0], np.minimum(place - window // 2, there[-1] + 1 - window)) + window - 1])
+    whole = pd.Series(y).groupby(place).agg(["sum", "count"]).reindex(range(place[-1] + 1), fill_value=0).rolling(window, min_periods=1).sum()
+    return np.asarray((whole["sum"] / whole["count"]).to_numpy()[np.maximum(there[0], np.minimum(place - window // 2, there[-1] + 1 - window)) + window - 1])
 
 
 def _without_season(y: np.ndarray[Any, Any], place: np.ndarray[Any, Any], period: int) -> np.ndarray[Any, Any]:
@@ -789,7 +871,7 @@ def _autocorrelation(y: np.ndarray[Any, Any], place: np.ndarray[Any, Any], lag: 
     stand for all, up to as many again."""
     level = y - np.polyval(np.polyfit(place, y, 1), place) if place[-1] >= len(y) else signal.detrend(y)
     level = _pulled_in(level, 4 * _usual(level - np.median(level)))
-    row = pd.Series(level, index=place).reindex(range(place[-1] + 1))
+    row = pd.Series(level).groupby(place).last().reindex(range(place[-1] + 1))
     pairs = int((row.notna() & row.shift(lag).notna()).sum())
     return float(acf(row.to_numpy(), nlags=lag, fft=True, missing="conservative")[lag]) * min(2.0, (len(y) - lag) / max(pairs, 1))
 
@@ -881,11 +963,11 @@ def _habits(y: np.ndarray[Any, Any], place: np.ndarray[Any, Any], period: int, d
     return np.where((side != 0) & (np.maximum(before, after) >= 5), off, 0.0)
 
 
-def _hours_of_a_change(y: np.ndarray[Any, Any], place: np.ndarray[Any, Any], stamps: pd.DatetimeIndex, day: int, before: pd.DataFrame,
-                       after: pd.DataFrame) -> str:
+def _hours_of_a_change(y: np.ndarray[Any, Any], place: np.ndarray[Any, Any], stamps: pd.DatetimeIndex, day: int, before: np.ndarray[Any, Any],
+                       after: np.ndarray[Any, Any]) -> str:
     """The hours next to each other around the one that changed most which changed at least half as much, when they are
     no more than half of the day and hold half of the change."""
-    of_side = [pd.Series(y[some.index]).groupby(place[some.index] % day).mean() for some in (before, after)]
+    of_side = [pd.Series(y[some]).groupby(place[some] % day).mean() for some in (before, after)]
     moved = (of_side[1] - of_side[0]).dropna()
     moved = moved.where(moved.abs() > 1e-9 * np.abs(y).max(), 0.0)  # what is tiny next to the values is rounding
     if not moved.any():
@@ -896,7 +978,7 @@ def _hours_of_a_change(y: np.ndarray[Any, Any], place: np.ndarray[Any, Any], sta
     first, last = less[less < day + top].max(initial=-1) + 1, less[less > day + top].min(initial=3 * day) - 1
     if 2 * (last - first + 1) > day or 2 * np.abs(row[first : last + 1]).sum() < np.abs(row[:day]).sum():
         return ""
-    clock = {int(place[i]) % day: f"{stamps[i]:%H:%M}" for some in (before, after) for i in some.index}
+    clock = {int(place[i]) % day: f"{stamps[i]:%H:%M}" for some in (before, after) for i in some}
     return " to ".join(dict.fromkeys(clock[at % day] for at in (first, last)))
 
 
@@ -907,11 +989,12 @@ def _events(z: np.ndarray[Any, Any], period: int | None) -> list[np.ndarray[Any,
     return [event for event in np.split(far, np.flatnonzero(np.diff(far) > near) + 1) if len(event)]
 
 
-def _scores(x: np.ndarray[Any, Any], heights: np.ndarray[Any, Any], usual: np.ndarray[Any, Any]) -> np.ndarray[Any, Any]:
+def _scores(x: np.ndarray[Any, Any], heights: np.ndarray[Any, Any], usual: np.ndarray[Any, Any], hour: np.ndarray[Any, Any]) -> np.ndarray[Any, Any]:
     """Robust z-scores of the distance from the median of the tenth of the series around each point (at least 13
     and at most 10,001 points), without the slope that the series has in most places. The first and last points have the
     window on one side only and are measured by how far all points are from the window on that side, and by the points
-    right around them, when those are nearer. Points that are ``usual`` at their hour are none."""
+    right around them, when those are nearer. An hour with at least 12 points whose median distance is larger than
+    that has a standard deviation of its own. Points that are ``usual`` at their hour are none."""
     n, lag = len(heights), max(2, len(heights) // 50)
     wide = x[lag:] - x[:-lag]
     y = heights - (float(np.median((heights[lag:] - heights[:-lag])[wide > 0] / wide[wide > 0])) if (wide > 0).any() else 0.0) * x
@@ -926,10 +1009,11 @@ def _scores(x: np.ndarray[Any, Any], heights: np.ndarray[Any, Any], usual: np.nd
         apart -= np.nanmedian(apart)
         apart[np.abs(apart) <= rounding] = 0
         spread = max(_usual(apart[~np.isnan(apart)]), move)
+        at_hour = 1.4826 * pd.Series(np.abs(apart)).groupby(hour).transform(lambda some: some.median() if some.count() >= 12 else 0.0).to_numpy()
         if shift:
             apart = np.where(np.abs(right_around) < np.abs(apart), right_around, apart)
         if spread > rounding:
-            z[judged] = apart[judged] / spread
+            z[judged] = (apart / np.maximum(at_hour, spread))[judged]
     z[usual] = 0
     return z
 

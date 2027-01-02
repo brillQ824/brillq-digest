@@ -94,7 +94,7 @@ def run(report: str | None = None) -> int:
     quote(digest, "cyan", limit=92)
     values, times = traffic_series()
     series_raw = "\n".join(f"{t},{v}" for t, v in zip(times, values))
-    series = digest_series(values, times, name="requests_per_hour", budget=250)
+    series = digest_series(values, times, name="requests_per_hour", budget=300)
     heading(f"A time series: requests per hour to a web service, {len(values):,} points")
     quote(series, "cyan", limit=92)
 

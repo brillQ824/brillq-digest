@@ -93,7 +93,7 @@ def draw_series(profile: Mapping[str, Any], values: Sequence[Any], times: Sequen
 
     changes = profile.get("changes", [])
     if changes:
-        level_of = (lambda some: quantile(sorted(some), 0.5)) if not profile.get("levels_of") else mean
+        level_of = mean if profile.get("season") else (lambda some: quantile(sorted(some), 0.5))
         bends = {c["index"] for c in changes if c["kind"] == "trend"}
         for first, last in pairwise([0, *(c["index"] for c in changes), len(ys)]):
             third = max(1, (last - first) // 3) if bends & {first, last} else last - first

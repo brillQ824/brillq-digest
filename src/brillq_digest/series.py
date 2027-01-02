@@ -7,10 +7,10 @@ from bisect import bisect_left, insort
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from datetime import datetime
-from itertools import pairwise
+from itertools import accumulate, pairwise
 from typing import Any
 
-from .changes import FEWEST, Change, from_pieces, lasting_changes, least_jump
+from .changes import FEWEST, Change, from_pieces, jumps_at, lasting_changes, least_jump
 from .load import (
     Columns,
     Table,
@@ -55,6 +55,9 @@ from .tokens import (
 )
 
 LEAST = 200  # tokens in which one of several series is told
+REPEATED = 10  # one time in so many may occur twice, as an hour of an autumn night does, or a row that was sent twice
+WEEKS = 4  # at most, whose mean is the level on one side of a change
+_UNITS = ("year", "month", "week", "day", "hour", "cycle", "point")  # of which a level can be the mean, the longest first
 _PACES = (("year", 365.2425), ("day", 1.0), ("hour", 1 / 24), ("minute", 1 / 1440), ("second", 1 / 86400))  # in days
 _SEASONS = {  # step in seconds -> candidate periods (in steps) and their names
     60: [(60, "hour"), (1440, "day")],
@@ -66,6 +69,8 @@ _SEASONS = {  # step in seconds -> candidate periods (in steps) and their names
     604800: [(4, "month"), (52, "year")],
     2592000: [(12, "year")],
 }
+_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
 
 def _label(moment: datetime | None, index: int) -> str:
@@ -179,13 +184,13 @@ def _habits(values: Sequence[float], positions: Sequence[int], period: int, day:
         for i in some:
             off[i] -= most
     asleep = {phase for phase, same in phases.items() if 2 * sum(values[i] == rest for i in same) > len(same)}
-    far = {positions[i]: (i, off[i]) for i, limit in enumerate(limits)
-           if abs(off[i]) > limit and not (values[i] == rest and positions[i] % period in asleep)}
+    far = {i: off[i] for i, limit in enumerate(limits) if abs(off[i]) > limit and not (values[i] == rest and positions[i] % period in asleep)}
+    there = {positions[i]: distance for i, distance in far.items()}
 
-    def often(place: int, off: float) -> bool:
-        return any(sum(far.get(place + k * day, (0, 0.0))[1] * off > 0 for k in way) >= 5 for way in (range(1, 8), range(-7, 0)))
+    def often(place: int, distance: float) -> bool:
+        return any(sum(there.get(place + k * day, 0.0) * distance > 0 for k in way) >= 5 for way in (range(1, 8), range(-7, 0)))
 
-    return {i: off for place, (i, off) in far.items() if often(place, off)}
+    return {i: distance for i, distance in far.items() if often(positions[i], distance)}
 
 
 def _sides(lasting: Sequence[Change], k: int, end: int, span: int) -> tuple[range, range]:
@@ -212,11 +217,49 @@ def _figures(lasting: Sequence[Change], xs: Sequence[float], ys: Sequence[float]
         if change.kind == "level":
             near = [pulled_in([ys[j] for j in side]) for side in _sides(lasting, k, len(ys), span)]
             old, new = map(mean, near)
-            around = math.sqrt(mean([(y - level) ** 2 for some, level in zip(near, (old, new)) for y in some]))
+            around = size * math.sqrt(mean([((y - level) / size) ** 2 for some, level in zip(near, (old, new)) for y in some]))
             if abs(new - old) < max(least, 0.1 * around) or fmt(old, digits) == fmt(new, digits):
                 return _figures([*lasting[:k], *lasting[k + 1 :]], xs, ys, span, size, slight, digits)
         told.append((change, old, new))
     return told
+
+
+def _beside(ends: Sequence[int], units: Sequence[tuple[str, Sequence[float], float, float, int]], still: Collection[int],
+            most: int) -> list[tuple[tuple[range, str, int], tuple[range, str, int]]]:
+    """The points whose mean is the level before and after each change: whole weeks next to it, where none fits before the
+    next change whole days, or what else comes next in ``units``, and at last ``most`` points; with the name of the unit
+    and how many they are. ``ends`` are the changes between the two ends of the series. A unit has a name, the place of
+    each point, the step between two places, its length, and how many are taken. It is whole when it holds nine tenths of
+    the points that it usually does, without those in ``still``, at which a meter stood still. A short stretch between two
+    changes, of up to ``WEEKS`` of them, has one level, that of all."""
+    n = ends[-1]
+    awake = [0, *accumulate(i not in still for i in range(n))]
+    usual = {}
+    for name, places, _, length, _ in units:
+        edges = [bisect_left(places, places[0] + k * length) for k in range(int((places[-1] - places[0]) / length) + 1)]
+        usual[name] = quantile(sorted(b - a for a, b in pairwise([*edges, n]) if b > a), 0.5)
+
+    def whole(a: int, b: int, ahead: bool) -> tuple[tuple[range, str, int], bool]:
+        """From the start of a stretch on, or up to its end; and whether that is the one level of the stretch."""
+        for name, places, step, length, count in units:
+            first, last = places[a], places[b] if b < n else places[-1] + step
+            fits, taken, edge = int((last - first) / length + 1e-6), 0, a if ahead else b
+            short = a > 0 and b < n and fits <= max(count, WEEKS)
+            while taken < (fits if short else min(fits, count)):
+                far = (taken + 1 - 1e-6) * length if ahead else (taken + 1 + 1e-6) * length
+                beyond = bisect_left(places, first + far if ahead else last - far, a, b)
+                if abs(awake[beyond] - awake[edge]) < 0.9 * usual[name]:
+                    break
+                taken, edge = taken + 1, beyond
+            if taken:
+                return (range(a, edge) if ahead else range(edge, b), name, taken), short
+        return (range(a, min(b, a + most)) if ahead else range(max(a, b - most), b), "point", min(b - a, most)), 0 < a < b <= min(n - 1, a + most)
+
+    levels = []
+    for a, b in pairwise(ends):
+        after, one = whole(a, b, True)
+        levels.append((after if one else whole(a, b, False)[0], after))
+    return [(before, after) for (before, _), (_, after) in pairwise(levels)]
 
 
 def _one_sided(brought: Sequence[float], changes: Sequence[Change], span: int) -> list[Change]:
@@ -231,12 +274,27 @@ def _one_sided(brought: Sequence[float], changes: Sequence[Change], span: int) -
     return told
 
 
-def _begun(xs: Sequence[float], levels: Sequence[float], without: Sequence[float], brought: Sequence[float], sensitivity: str,
-           span: int) -> list[Change]:
+def _shares(brought: Sequence[float], numbers: Sequence[int], week: int) -> tuple[list[int], list[float]]:
+    """What habits brought to each day, as a share of what they usually bring on this day of the week of ``week`` days, and
+    the days of which that can be said: a shift of working days leaves the weekends empty. ``numbers`` are those of the days."""
+    amounts = {phase: sorted(amount for amount in some if amount) for phase, some in _by_phase(brought, numbers, week).items()}
+    most = max(map(len, amounts.values()))
+    usual = {phase: quantile(some, 0.5) for phase, some in amounts.items() if some and 2 * len(some) >= most}
+    kept = [k for k, number in enumerate(numbers) if usual.get(number % week)]
+    return kept, [brought[k] / usual[numbers[k] % week] for k in kept]
+
+
+def _begun(xs: Sequence[float], levels: Sequence[float], without: Sequence[float], brought: Sequence[float], numbers: Sequence[int],
+           week: int, sensitivity: str, span: int) -> list[Change]:
     """The lasting changes of the ``levels`` of whole days: where habits begin or end, and those of the days ``without``
     the habits."""
-    least = least_jump(levels, sensitivity)
-    begun = [change._replace(least=least) for change in _one_sided(brought, lasting_changes(xs, brought, sensitivity, span, jumps=True), span)]
+    least, kept, shares = least_jump(levels, sensitivity), *_shares(brought, numbers, week)
+    places, heights = [xs[k] for k in kept], [levels[k] for k in kept]
+    begun = lasting_changes(places, shares, sensitivity, span, jumps=True)
+    ends = [0, *(change.at for change in begun), len(kept)]  # what grows with the season passes for a habit from some day on
+    begun = [change._replace(at=kept[change.at], least=least) for a, change, b in zip(ends, begun, ends[2:])
+             if jumps_at(places, heights, a, change.at, b, span)]
+    begun = _one_sided(brought, begun, span)
     others = [change._replace(least=max(change.least, least)) for change in lasting_changes(xs, without, sensitivity, span)
               if all(abs(change.at - one.at) >= max(4, len(brought) // 25) for one in begun)]
     return sorted(begun + others)
@@ -260,23 +318,22 @@ def _with_habits(
     levels = _means_of_days([y + habits.get(i, 0.0) for i, y in enumerate(by_hour)], week // day, days, odd)
     brought = [mean([habits.get(i, 0.0) for i in some]) for some in days.values()]
     places, heights, span = [xs[i] for i, _ in levels], [level for _, level in levels], max(10, len(levels) // 20)
-    figures = _figures(_begun(places, heights, [level for _, level in without], brought, sensitivity, span), places, heights, span, size, slight, digits)
+    figures = _figures(_begun(places, heights, [level for _, level in without], brought, list(days), week // day, sensitivity, span), places, heights, span, size, slight, digits)
     if not _one_sided(brought, [change for change, _, _ in figures], span):
         return None
     return [y + habits.get(i, 0.0) for i, y in enumerate(steady)], strange, levels, figures
 
 
-def _hours(values: Sequence[float], positions: Sequence[int], day: int, sides: Iterable[Iterable[Sequence[int]]],
-           odd: Collection[int], size: float) -> tuple[int, int] | None:
+def _hours(values: Sequence[float], positions: Sequence[int], day: int, sides: Iterable[Sequence[int]], size: float) -> tuple[int, int] | None:
     """A point at the first and one at the last of the hours from which most of a change comes: the one that changed most,
-    and those next to it that changed at least half as much. ``sides`` are the days before and after the change. Nothing
+    and those next to it that changed at least half as much. ``sides`` are the points before and after the change. Nothing
     when these hours are more than half of the day, or when most of the change comes from others. What is tiny next to the
     ``size`` of the values is rounding."""
     means: list[dict[int, float]] = []
     point: dict[int, int] = {}
-    for days in sides:
+    for some in sides:
         hours: dict[int, list[float]] = {}
-        for i in (i for some in days for i in some if i not in odd):
+        for i in some:
             hours.setdefault(positions[i] % day, []).append(values[i])
             point[positions[i] % day] = i
         means.append({hour: mean(some) for hour, some in hours.items()})
@@ -336,11 +393,12 @@ def _medians_at_the_end(values: Sequence[float], half: int) -> list[float]:
     return medians
 
 
-def _anomalies(values: Sequence[float], near: int, size: float, usual: Collection[int]) -> list[tuple[int, float, list[int]]]:
+def _anomalies(values: Sequence[float], near: int, size: float, usual: Collection[int], hours: Sequence[int]) -> list[tuple[int, float, list[int]]]:
     """Points at least five robust standard deviations away from the median of the points around them, the
     farthest first. The window is a tenth of the series (13 to 10,000 points), because the median of a narrower
-    one follows an unusual stretch. Points within ``near`` of each other are one event, told by its farthest
-    point: its index, its z-score and all points of the event. A point near an end has the window on one side only, so that it is
+    one follows an unusual stretch. Where the points of one of the ``hours`` lie farther apart than the others do,
+    as in the evening of a house, their own standard deviation counts. Points within ``near`` of each other are one
+    event, told by its farthest point: its index, its z-score and all points of the event. A point near an end has the window on one side only, so that it is
     measured by how far the others are from the window on that side of them. It also has to stand out from the points right
     around it: a level of its own at an end, longer than half the window, is none. The turn of a smooth curve is no
     anomaly: what the values usually move from one point to the next is taken for usual too. ``size`` is how large
@@ -356,12 +414,17 @@ def _anomalies(values: Sequence[float], near: int, size: float, usual: Collectio
         center = quantile(sorted(apart.values()), 0.5)
         apart = {i: a - center if abs(a - center) > rounding else 0.0 for i, a in apart.items()}
         spread = max(usual_distance(list(apart.values())), move)
+        of_hour: dict[int, list[float]] = {}
+        for i, a in apart.items():
+            of_hour.setdefault(hours[i], []).append(a)
+        # from the median distance alone: what is done at one hour on every fourth day is still unusual there
+        spreads = {hour: max(spread, 1.4826 * quantile(sorted(map(abs, some)), 0.5)) for hour, some in of_hour.items() if len(some) >= FEWEST}
         if ahead:
             around = _medians_at_the_end(values if ahead > 0 else values[::-1], half)
             for i, median in zip(judged, around if ahead > 0 else reversed(around)):
                 apart[i] = min(apart[i], values[i] - median, key=abs)
         for i in judged:
-            scores[i] = apart[i] / spread if spread > rounding and i not in usual else 0.0
+            scores[i] = apart[i] / spreads.get(hours[i], spread) if spread > rounding and i not in usual else 0.0
     events: list[list[int]] = []
     for i, z in enumerate(scores):
         if abs(z) >= 5:
@@ -371,6 +434,43 @@ def _anomalies(values: Sequence[float], near: int, size: float, usual: Collectio
                 events.append([i])
     strongest = [(max(event, key=lambda i: abs(scores[i])), event) for event in events]
     return sorted(((i, scores[i], event) for i, event in strongest), key=lambda e: -abs(e[1]))
+
+
+def _usual(ts: Sequence[datetime], xs: Sequence[float], ys: Sequence[float], rhythm: str, daily: bool,
+           unusual: Mapping[str, Collection[int]], slope: float) -> dict[str, dict[str, Any]]:
+    """What is usual in a ``rhythm`` of a day, a week or a year: the mean of each hour, each day of the week or each month,
+    without the ``unusual`` points. Only whole days count for the week, because one that begins at noon lacks its night. The
+    ``slope`` of the trend is taken out where it moves a mean by more than a twentieth of the distance between the highest and
+    the lowest: a rise lifts the last months of every year."""
+    left_out = set[int]().union(*unusual.values())
+    days: dict[int, list[int]] = {}
+    for i, moment in enumerate(ts):
+        days.setdefault(moment.toordinal(), []).append(i)
+    full = 0.9 * quantile(sorted(map(len, days.values())), 0.5)
+    parts: list[tuple[str, str, Callable[[datetime], int], Callable[[int], str]]] = []
+    if rhythm in ("day", "week") and not daily:
+        parts.append(("day", "each hour", lambda moment: moment.hour, "{:02}:00".format))
+    if rhythm == "week":
+        parts.append(("week", "each day" if daily else "whole days", datetime.weekday, _WEEKDAYS.__getitem__))
+    if rhythm == "year":
+        parts.append(("year", "each month", lambda moment: moment.month - 1, _MONTHS.__getitem__))
+    out, middle, rounding = {}, mean(xs), 1e-12 * max(map(abs, ys))
+    for name, of, part, called in parts:
+        groups: dict[int, list[int]] = {}
+        for day in days.values():
+            some = [i for i in day if i not in left_out]
+            if name != "week" or len(some) > full:
+                for i in some:
+                    groups.setdefault(part(ts[i]), []).append(i)
+        means = [mean([ys[i] for i in groups[k]]) for k in sorted(groups)]
+        risen = [slope * (mean([xs[i] for i in groups[k]]) - middle) for k in sorted(groups)]
+        if len(means) > 1:
+            without = [what for what, some in unusual.items() if some]
+            if rounding < max(means) - min(means) < 20 * max(map(abs, risen)):
+                means, without = [value - rise for value, rise in zip(means, risen)], [*without, "the trend"]
+            out[name] = {"mean_of": of, "without": without,
+                         "means": {called(k): value if abs(value) > rounding else 0.0 for k, value in zip(sorted(groups), means)}}
+    return out
 
 
 def profile_series(
@@ -428,7 +528,7 @@ def profile_series(
     if steps:
         out["step_seconds"], out["regular"] = steps.step, steps.regular
         out["gaps"], out["gap_points"], out["repeated_times"] = steps.gaps, steps.gap_points, steps.repeated
-        if steps.regular and not steps.repeated:
+        if steps.regular and steps.repeated <= n / REPEATED:
             step = steps.step
     if n >= 3:
         per_step = _slope(xs, ys, size)
@@ -443,6 +543,8 @@ def profile_series(
             "per_step": per_step if not has_time else None,
         }
     positions = steps.positions if steps and step else list(range(n)) if has_time else rows
+    if step and step < 86400 and ts[0].tzinfo and len({m.utcoffset() for m in ts}) > 1:  # a shop opens by the clock on its wall
+        positions = list(accumulate((round((m.replace(tzinfo=None) - ts[0].replace(tzinfo=None)).total_seconds() / step) for m in ts), max))
     if n >= 16:
         candidates: list[int] | None = None
         names: dict[int, str] = {}
@@ -480,7 +582,7 @@ def profile_series(
 
     def unusual(heights: Sequence[float], usual: Collection[int] = ()) -> list[tuple[int, float, list[int]]]:
         slope = _usual_slope(xs, heights)
-        return _anomalies([y - slope * (x - xs[0]) for x, y in zip(xs, heights)], near, size, usual) if n >= 20 else []
+        return _anomalies([y - slope * (x - xs[0]) for x, y in zip(xs, heights)], near, size, usual, hour_of) if n >= 20 else []
 
     counts = Counter(ys)
     points_at_rest = max(counts.values())
@@ -500,15 +602,20 @@ def profile_series(
             habits = _habits(ys, positions, period, day, size, rest if mostly_at_rest else None)
             if sum(any(i in habits for i in some) for some in days.values()) < max(10, len(days) / 10):
                 habits = {}
+    hour_of = [position % day for position in positions] if three_rounds else [0] * n  # or the day of the week, the month
     # next to a strong rhythm, what is left without it can change by next to nothing
     slight = max(1e-9 * size, 0.01 * spread_of(ordered))
-    # whole days are compared where most hours are at rest, or where something runs at some hours from one day on
-    levels = _levels_of_days(ys, positions, week, days.values(), rest, size) if mostly_at_rest else []
+    # whole days are compared where the rhythm is a week, in which a holiday looks like a change of level, where most hours are
+    # at rest, and where something runs at some hours from one day on
+    levels = (_levels_of_days(ys, positions, week, days.values(), rest, size) if mostly_at_rest
+              else _means_of_days(_without_season(ys, positions, day), week // day, days, ()) if day < week == period else [])
     left, plain, spots = picked(xs), picked(adjusted), moving
     span = max(10, period or 0, n // 20)  # the points on each side that tell the levels before and after
     if len(levels) >= 12:
         left, plain, spots, span = [xs[i] for i, _ in levels], [level for _, level in levels], [i for i, _ in levels], max(10, len(levels) // 20)
-    lasting = lasting_changes(left, plain, sensitivity, span)
+    # a slope that holds for a day and a half is no trend; a pause of a day and a half is one
+    held = 2 * day if period and names.get(day) == "day" and spots is moving else 0
+    lasting = lasting_changes(left, plain, sensitivity, span, held, bool(period) and names.get(period) in ("day", "week"))
     figures = _figures(lasting, left, plain, span, size, slight, out["digits"])
     first_of = {some[0]: some for some in days.values()}
     told = None
@@ -519,7 +626,7 @@ def profile_series(
             told = _with_habits(xs, ys, positions, (period, day, week), days, habits, unusual, sensitivity, size, slight, out["digits"])
     if told:
         adjusted, strange, levels, figures = told
-        spots, span = [i for i, _ in levels], max(10, len(levels) // 20)
+        left, plain, spots, span = [xs[i] for i, _ in levels], [level for _, level in levels], [i for i, _ in levels], max(10, len(levels) // 20)
     elif habits:  # usual at their hours, when a change of whole days has them on one side
         brought = [mean([habits.get(i, 0.0) for i in first_of[spot]]) for spot in spots] if len(levels) >= 12 else []
         if brought and _one_sided(brought, [change for change, _, _ in figures], span):
@@ -529,16 +636,42 @@ def profile_series(
     if not habits:  # told point by point, when no change tells where they come from
         strange = unusual(adjusted if three_rounds else ys)
     odd = {i for _, _, event in strange for i in event}
-    out["levels_of"] = f"whole {names.get(day, 'cycle')}s" if len(levels) >= 12 else None
-    out["changes"], lasting = [], [change for change, _, _ in figures]
-    for k, (change, old, new) in enumerate(figures):
-        hours, per = None, 1
+    # the level on each side of a change is a plain mean of the values, whatever they were compared by: of whole weeks or days
+    # of a twentieth of the series, so that a rise hardly gets into it
+    most = max(10, n // 20)
+    units: list[tuple[str, Sequence[float], float, float, int]] = []
+    if steps:
+        weeks = min(WEEKS, max(1, int((xs[-1] - xs[0]) / 20 / 604800)))
+        units = [(unit, positions, 1, length / step, count) if step else (unit, xs, steps.step, length, count)
+                 for unit, length, count, least in (("week", 604800, weeks, 600000), ("day", 86400, 6, 87000)) if steps.step < least]
+    if period and names.get(period) not in ("day", "week"):  # a month or a year comes before a week, in which its rhythm would show
+        units.insert(0 if step and period * step > 604800 else len(units), (names.get(period, "cycle"), positions, 1, period, max(1, most // period)))
+    # one that is farther from all the usual ones than these are from each other is a wrong reading
+    low, high = min(known := [y for i, y in enumerate(ys) if i not in odd]), max(known)
+    wrong = {i for i in odd if not low - (high - low) <= ys[i] <= high + (high - low)}
+    hidden: int | None = 0
+    while hidden is not None:
+        beside = _beside([0, *(spots[change.at] for change, _, _ in figures), n], units, resting, most)
+        points = [[[i for i in some if i not in wrong] or some for some, _, _ in sides] for sides in beside]
+        means = [[mean([ys[i] for i in some]) for some in both] for both in points]
+        hidden = next((k for k, ((change, old, new), (before, after)) in enumerate(zip(figures, means)) if change.kind == "level" and (
+            (after > before) != (new > old) or abs(after - before) < max(slight, 0.5 * abs(new - old))
+            or fmt(before, out["digits"]) == fmt(after, out["digits"]))), None)
+        if hidden is not None:  # the values themselves do not show it
+            figures = _figures([change for k, (change, _, _) in enumerate(figures) if k != hidden], left, plain, span, size, slight, out["digits"])
+    out["changes"] = []
+    for (change, old, new), sides, both, (before, after) in zip(figures, beside, points, means):
+        told_of: dict[str, Any] = {"hours": None}
         if change.kind == "trend":
-            per = 86400 if has_time else 1
-        elif habits and has_time and names.get(day) == "day":
-            hours = _hours(ys, positions, day, ([first_of[spots[j]] for j in side] for side in _sides(lasting, k, len(spots), span)), odd, size)
-        out["changes"].append({"at": labels[spots[change.at]], "index": spots[change.at], "kind": change.kind, "before": old * per, "after": new * per,
-                               "hours": hours and [f"{ts[i]:%H:%M}" for i in hours], "strength": change.strength})
+            before, after = (slope * (86400 if has_time else 1) for slope in (old, new))
+        else:
+            told_of.update({f"{side}_of": counted(count, unit) for side, (_, unit, count) in zip(("before", "after"), sides)})
+            told_of["without"] = [labels[i] for (some, _, _), kept in zip(sides, both) for i in some if i in wrong and i not in kept]
+            if habits and has_time and names.get(day) == "day" and all(unit in ("week", "day") for _, unit, _ in sides):
+                hours = _hours(ys, positions, day, both, size)
+                told_of["hours"] = hours and [f"{ts[i]:%H:%M}" for i in hours]
+        out["changes"].append({"at": labels[spots[change.at]], "index": spots[change.at], "kind": change.kind, "before": before, "after": after,
+                               **told_of, "strength": change.strength})
     smooth, shape_of = ys, None
     part = max(1, n // 10)
     if period:  # whole cycles, in which the rhythm does not show
@@ -567,7 +700,8 @@ def profile_series(
             inner = [i for i in sample if positions[0] <= positions[i] - window // 2 <= positions[-1] + 1 - window]
             slope = _slope([xs[i] for i in inner], [smooth[i] for i in inner], size)
             moved = slope * (xs[-1] - xs[0])
-            out["trend"].update({"direction": "flat" if abs(moved) <= 0.5 * spread else "rising" if moved > 0 else "falling",
+            # day and night lie far apart in a series that goes nowhere, so the values are taken without their rhythm
+            out["trend"].update({"direction": "flat" if abs(moved) <= 0.5 * std(adjusted) else "rising" if moved > 0 else "falling",
                                  "per_day": slope * 86400 if has_time else None, "per_step": slope if not has_time else None})
         head, tail = mean(ys[:part]), mean(ys[-part:])
         out["trend"].update({"points": part, "head_mean": head, "tail_mean": tail, "change": _change(tail, head, size)})
@@ -578,6 +712,11 @@ def profile_series(
         keep = rdp([(xs[i], smooth[i]) for i in told_at], key_points, out["std"] / 20)
         out["shape"] = [(labels[told_at[k]], smooth[told_at[k]]) for k in keep]
         out["shape_of"] = shape_of
+    if has_time and period and period in names:
+        # fewer than three rounds do not show what is usual at an hour or in a month: its highest values may be the anomalies
+        left_out = {"anomalies": odd if three_rounds else (), "unchanging values": {i for run in still for i in run}}
+        if usual := _usual(ts, xs, ys, names[period], "day" not in names.values(), left_out, out["trend"]["per_day"] / 86400):
+            out["usual"] = usual
     return out
 
 
@@ -602,6 +741,19 @@ def _series(name: str) -> str:
     return f"Series {name}" if name else "Series"
 
 
+def _unit(of: str) -> str:
+    return of.split(" ")[1].removesuffix("s")
+
+
+def _levels_of(changes: Iterable[Mapping[str, Any]]) -> tuple[str, str]:
+    """The unit of which most of the levels beside these changes are the mean, and what the digest calls it."""
+    sides = [of for change in changes for of in (change["before_of"], change["after_of"])]
+    units, counts = [_unit(of) for of in sides], [int(of.split(" ")[0]) for of in sides if _unit(of) == "point"]
+    unit = min(units, key=lambda unit: (-units.count(unit), _UNITS.index(unit)))
+    called = f"{'up to ' * (min(counts) < max(counts))}{max(counts)} points" if unit == "point" else f"whole {unit}s"
+    return unit, called + " without outliers" * any(change["without"] for change in changes)
+
+
 def _most_at(change: Mapping[str, Any]) -> str:
     """The hours from which most of a change comes, when it comes from some of them."""
     if not change.get("hours"):
@@ -610,9 +762,28 @@ def _most_at(change: Mapping[str, Any]) -> str:
     return f" (most of it at {first}{f' to {last}' if last != first else ''})"
 
 
+def _usual_line(name: str, usual: Mapping[str, Any], slight: float, brevity: int, level: Callable[[float], str]) -> str:
+    """The usual day, week or year in one line. Of a day it tells the points that keep its shape, always with the highest and
+    the lowest among them, and with much ``brevity`` only these two."""
+    *others, last = usual["without"] or [""]
+    without = f" without {', '.join(others)}{' and ' * bool(others)}{last}" if last else ""
+    labels, means = list(usual["means"]), list(usual["means"].values())
+    ends = means.index(max(means)), means.index(min(means))
+    title = f"Usual {name} (mean of {usual['mean_of']}{without}"
+    if brevity > 5:
+        highest, lowest = (f"{labels[k]} {level(means[k])}" for k in ends)
+        return f"{title}): highest {highest}, lowest {lowest}."
+    told = list(range(len(means)))
+    if name == "day":
+        points = [(float(label[:2]), value) for label, value in zip(labels, means)]
+        told = rdp(points, 8 if brevity < 1 else 6 if brevity < 5 else 4, max(slight, 0.1 * (max(means) - min(means))), ends)
+    count = f", {len(told)} key points" if len(told) < len(means) else ""
+    return f"{title}{count}): " + ", ".join(f"{labels[k]} {level(means[k])}" for k in told) + "."
+
+
 def _lines(profile: dict[str, Any], name: str, brevity: int = 0) -> list[str]:
-    """The lines of the digest, the most important first. With more ``brevity`` the shape gets fewer points and
-    then goes, fewer of the anomalies are listed, the recent change goes and the level loses its places."""
+    """The lines of the digest, the most important first. With more ``brevity`` the usual day and the shape get fewer
+    points and then the shape goes, fewer of the anomalies are listed, the recent change goes and the level loses its places."""
     n = profile["points"]
 
     def level(value: float) -> str:
@@ -635,7 +806,7 @@ def _lines(profile: dict[str, Any], name: str, brevity: int = 0) -> list[str]:
         if doubt := profile.get("unclear" if what == "scale" else "unclear_dates"):
             head += f"; {what} unclear, {unclear(doubt)}"
     lines = [head + "."]
-    if brevity < 6:
+    if brevity < 7:
         lines.append(
             f"Level: mean {level(profile['mean'])}, median {level(profile['median'])}, std {fmt(profile['std'])}; "
             f"min {level(profile['min'])} at {profile['min_at']}; max {level(profile['max'])} at {profile['max_at']}; "
@@ -652,37 +823,45 @@ def _lines(profile: dict[str, Any], name: str, brevity: int = 0) -> list[str]:
         lines.append(f"Trend: {trend['direction']} (robust slope {fmt(rate)} per {pace}{change}).")
     if profile.get("season"):
         season = profile["season"]
-        step = profile.get("step_seconds") if profile.get("regular") and not profile["repeated_times"] else None
+        step = profile.get("step_seconds") if profile.get("regular") and profile["repeated_times"] <= n / REPEATED else None
         lines.append(f"Seasonality: repeats {_period_text(season, step)}, "
                      f"autocorrelation {season['strength']:.2f}.")
+    apart = {what: max(usual["means"].values()) - min(usual["means"].values()) for what, usual in profile.get("usual", {}).items()}
+    for what, usual in profile.get("usual", {}).items():
+        alike = 20 * apart[what] < apart.get("day", 0.0)  # days that differ by next to nothing beside the hours are told in short
+        lines.append(_usual_line(what, usual, profile["std"] / 20, 6 if alike else brevity, level))
     if still := profile.get("unchanging"):
-        longest = sorted(still, key=lambda s: -s["points"])[: 6 if brevity < 4 else 3 if brevity < 6 else 1]
+        longest = sorted(still, key=lambda s: -s["points"])[: 6 if brevity < 5 else 3 if brevity < 7 else 1]
         text = "; ".join(f"{level(s['value'])} from {s['from']} to {s['to']} ({s['points']:,} points)" for s in still if s in longest)
         more = len(still) - len(longest)
         lines.append(f"Unchanging: {text}" + (f"; {more} more" if more else "") + ".")
     changes = profile.get("changes", [])
-    plainest = sorted(changes, key=lambda c: -c["strength"])[: 8 if brevity < 2 else 5 if brevity < 4 else 3 if brevity < 6 else 1]
-    whole = f" (mean of {profile['levels_of']})" if profile.get("levels_of") else ""
-    for kind, title, size, write in (("level", f"Level shifts{whole}", 1.0, level), ("trend", f"Trend changes (per {pace})", days, fmt)):
+    plainest = sorted(changes, key=lambda c: -c["strength"])[: 8 if brevity < 3 else 5 if brevity < 5 else 3 if brevity < 7 else 1]
+    for kind in ("level", "trend"):
         told = [c for c in changes if c["kind"] == kind and c in plainest]
-        more = sum(c["kind"] == kind for c in changes) - len(told)
-        if told:
-            text = "; ".join(f"at {c['at']} {write(c['before'] * size)} -> {write(c['after'] * size)}{_most_at(c)}" for c in told)
-            lines.append(f"{title}: {text}" + (f"; {more} more" if more else "") + ".")
+        others = f"; {untold} more" if (untold := sum(c["kind"] == kind for c in changes) - len(told)) else ""
+        if told and kind == "level":
+            unit, called = _levels_of(told)
+            before, after = ([level(c[side]) + f" (of {of})" * (_unit(of) != unit) for c in told for of in [c[f"{side}_of"]]] for side in ("before", "after"))
+            text = "; ".join(f"at {c['at']} {old} -> {new}{_most_at(c)}" for c, old, new in zip(told, before, after))
+            lines.append(f"Level shifts (mean of {called}): {text}{others}.")
+        elif told:
+            text = "; ".join(f"at {c['at']} {fmt(c['before'] * days)} -> {fmt(c['after'] * days)}" for c in told)
+            lines.append(f"Trend changes (per {pace}): {text}{others}.")
     if profile.get("anomalies"):
-        listed = profile["anomalies"][:6 if brevity < 4 else 3 if brevity < 6 else 1]
+        listed = profile["anomalies"][:6 if brevity < 5 else 3 if brevity < 7 else 1]
         text = "; ".join(f"{a['at']} {level(a['value'])} (z {a['z']:+.1f})" for a in listed)
         more = profile["anomaly_count"] - len(listed)
         lines.append(f"Anomalies: {text}" + (f"; {more} more" if more > 0 else "") + ".")
     elif "anomalies" in profile:
         lines.append("Anomalies: none (robust z-score 5 or more).")
-    if profile.get("recent") and brevity < 5:
+    if profile.get("recent") and brevity < 6:
         r = profile["recent"]
         change = "" if math.isnan(r["change"]) else f" ({r['change']:+.1%})"
         lines.append(f"Recent: last {r['points']} points mean {level(r['mean'])} vs {level(r['before'])} before{change}.")
     shape = profile.get("shape")
-    if shape and brevity < 3:
-        for _ in range(brevity):  # every second point, and always the last
+    if shape and brevity < 4:
+        for _ in range(brevity - 1):  # every second point, and always the last
             shape = [*shape[:-1:2], shape[-1]] if len(shape) > 4 else shape
         title = f"Shape of {profile['shape_of']}" if profile["shape_of"] else "Shape"
         lines.append(f"{title} ({len(shape)} key points): " + ", ".join(f"{at} {level(value)}" for at, value in shape) + ".")
@@ -695,7 +874,7 @@ def _told(profile: dict[str, Any], budget: float, name: str) -> str:
     size = ": no numeric values."
     if profile["points"]:
         size = f": {counted(format(profile['points'], ','), 'point')}."
-        for brevity in range(7):
+        for brevity in range(8):
             text = "\n".join(_lines(profile, name, brevity))
             if most_tokens(text) <= budget:
                 return text

@@ -29,7 +29,7 @@ _LETTERS = {**dict.fromkeys("jkvwz", 1.12), **dict.fromkeys("afghilmpsuy", 0.55)
 # laid out by their number, which stays above the real count unless the names in the data are very odd.
 _SHORT = re.compile(r"[A-Z]?[a-z]{1,5}|[A-Z]{1,2}|[0-9]{1,3}|[\u0370-\u1dff]{1,2}|[^\W\d_]|\s(?=\d)|_{1,16}|[!-/:-@\[-^`{-~]{1,3}|[^\w\s]|\n")
 _LONG = 500_000  # characters read at once; tiktoken breaks down on a million spaces
-ROUNDS = 8  # how often a digest is laid out at most to fill a budget that a tokenizer counts
+ROUNDS = 10  # how often a digest is laid out to fill a budget that a tokenizer counts; smaller ones follow when none has fitted
 NAME_LENGTH, NAME_TOKENS = 60, 30  # what the name of a table, a column or a series may take
 
 
@@ -213,19 +213,26 @@ def fitted(render: Callable[[float], str], budget: float, tokens: Tokens) -> str
 
 def _filled(render: Callable[[float], str], budget: float, count: Callable[[str], int]) -> str:
     """The longest text within the budget that a few attempts find, or the shortest text that there is."""
-    best, room, low, high = "", float(budget), 0.0, float("inf")
+    best, last, room, low, high = "", "", float(budget), 0.0, float("inf")
     for _ in range(ROUNDS):
         text = render(room)
         needed = max(count(text), 1)
         if needed > budget:
             high = room
-        elif text == best:  # there is nothing more to tell
+        elif text == best and high == float("inf"):  # there is nothing more to tell
             break
         else:
             best, low = text, room
-        room *= budget / needed
-        if not low < room < high:
-            room = (low + high) / 2
-        if high - low < 0.01 * budget:
+        if needed == budget:  # not one token is left
             break
+        room *= budget / needed
+        if text == last or not low < room < high:  # a little less room can lay out the same text: then a longer step
+            room = (low + high) / 2
+        if best and high - low < 0.01 * budget:
+            break
+        last = text
+    while not best and high > 1:  # nothing has fitted yet, and there may be more to tell than the first line
+        high /= 2
+        text = render(high)
+        best = text if count(text) <= budget else ""
     return best or render(0)

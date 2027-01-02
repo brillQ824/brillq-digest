@@ -33,7 +33,7 @@ def table(raw, name="t"):
 def test_the_findings_are_written_on_the_series():
     picture, html = series(*traffic_series())
     assert "2,160 points told in" in picture
-    assert "1290 on 2025-01-26 11:00" in picture and "from 482.1 to 541.4" in picture and "the same rhythm every day" in picture
+    assert "1290 on 2025-01-26 11:00" in picture and "from 481.1 to 544.3" in picture and "the same rhythm every day" in picture
     assert "Seasonality: repeats every 24 points" in html
 
 

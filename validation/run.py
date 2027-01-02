@@ -237,7 +237,7 @@ def share(flags: Iterable[bool]) -> dict[str, Any]:
 
 def printed_changes(text: str, times: Sequence[datetime] | None) -> list[int]:
     lines = [x for x in text.split("\n") if x.startswith(("Level shifts", "Trend changes"))]
-    marks = re.findall(rf"at ({AT}) {NUMBER} -> ", " ".join(lines))
+    marks = re.findall(rf"at ({AT}) {NUMBER}(?: \(of \d+ \w+\))? -> ", " ".join(lines))
     return sorted(int(m[1:]) if times is None else list(times).index(datetime.fromisoformat(m)) for m in marks)
 
 

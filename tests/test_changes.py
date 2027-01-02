@@ -51,7 +51,7 @@ def test_a_change_of_level_and_a_change_of_trend_are_told_apart():
 
 def test_the_month_in_which_seat_belts_became_compulsory():
     text = digest_series(DRIVERS, MONTHS, name="drivers")
-    assert "Level shifts: at 1973-11-01 2053 -> 1799; at 1983-02-01 1625 -> 1278." in text and "Trend changes" not in text
+    assert "Level shifts (mean of whole years): at 1973-11-01 2053 -> 1799; at 1983-02-01 1625 -> 1278." in text and "Trend changes" not in text
 
 
 def test_slopes_before_and_after_are_told_in_a_unit_that_fits_the_length():

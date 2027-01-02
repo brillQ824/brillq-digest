@@ -132,7 +132,7 @@ def test_what_is_done_at_some_hours_from_one_day_on_is_one_change():
     times = hours(90)
     for seed in range(5):
         text = digest_series(house(times, seed, from_day=55), times)
-        assert line(text, "Level shifts").startswith("Level shifts (mean of whole days): at 2026-04-25 0.5")
+        assert line(text, "Level shifts").startswith("Level shifts (mean of whole weeks): at 2026-04-25 0.5")
         assert line(text, "Level shifts").endswith(" (most of it at 00:00 to 03:00).") and "; " not in line(text, "Level shifts")
         assert "Anomalies: none" in text and "Trend changes" not in text
         before, after = (profile_series(house(times, seed, from_day=55), times)["changes"][0][side] for side in ("before", "after"))
@@ -154,7 +154,7 @@ def test_the_hours_of_a_change_are_named_when_they_say_something(what, told):
         [change] = profile["changes"]
         assert change["kind"] == "level" and abs(change["index"] / 24 - what.get("until_day", what["from_day"])) <= 1
         assert (change["after"] > change["before"]) == ("until_day" not in what)
-        assert "Level shifts (mean of whole days): " in text and line(text, "Level shifts").endswith(told)
+        assert "Level shifts (mean of whole weeks): " in text and line(text, "Level shifts").endswith(told)
         assert ("most of it" in text) == (told != ".")
         assert profile["anomaly_count"] <= 1
 
@@ -174,24 +174,24 @@ def test_what_is_done_now_and_then_stays_a_list_of_anomalies():
     times = hours(90)
     for what in ({"share": 0.3, "from_day": 0}, {"from_day": 40, "until_day": 47}):
         profile = profile_series(house(times, 2, at=[20], **what), times)
-        assert profile["changes"] == [] and profile["anomaly_count"] >= 7 and not profile["levels_of"]
+        assert profile["changes"] == [] and profile["anomaly_count"] >= 7
 
 
 def test_a_shop_that_stays_open_longer():
     times = hours(90)
     values = [v or (round(random.Random(i).uniform(35, 45), 2) if i >= 60 * 24 and times[i].hour in (20, 21) else 0.0) for i, v in enumerate(shop(times, sunday=1.0))]
     text = digest_series(values, times)
-    assert line(text, "Level shifts").startswith("Level shifts (mean of whole days): at 2026-04-30 ")
+    assert line(text, "Level shifts").startswith("Level shifts (mean of whole weeks): at 2026-04-30 ")
     assert line(text, "Level shifts").endswith(" (most of it at 20:00 to 21:00).") and " 20:00 " not in line(text, "Anomalies")
 
 
-def test_the_levels_of_a_shop_on_the_picture_are_those_of_whole_days():
+def test_the_levels_of_a_shop_on_the_picture_are_those_of_whole_weeks():
     times = hours(90)
     values = shop(times, level=lambda day: 1.5 if day >= 60 else 1.0)
     profile = profile_series(values, times)
     picture = draw_series(profile, values, times, "text").svg()
     [change] = profile["changes"]
-    assert profile["levels_of"] == "whole days" and f"from {change['before']:.4g} to {change['after']:.4g}" in picture
+    assert change["before_of"] == change["after_of"] == "1 week" and f"from {change['before']:.4g} to {change['after']:.4g}" in picture
 
 
 def test_a_meter_that_stands_still_is_neither_a_trend_nor_a_level():
@@ -200,7 +200,7 @@ def test_a_meter_that_stands_still_is_neither_a_trend_nor_a_level():
     assert line(text, "Unchanging") == "Unchanging: 0 from 2026-04-10 to 2026-04-12 23:00 (72 points)."
     assert "Level shifts" not in text and "Trend changes" not in text
     both = digest_series(meter(times, still=range(40 * 24, 43 * 24), more_from=60 * 24), times)
-    assert "Unchanging: 0 from 2026-04-10" in both and "Level shifts: at 2026-04-30 " in both and "Trend changes" not in both
+    assert "Unchanging: 0 from 2026-04-10" in both and "Level shifts (mean of whole weeks): at 2026-04-30 " in both and "Trend changes" not in both
 
 
 def test_what_usually_stays_the_same_is_not_told_as_unchanging():
@@ -220,7 +220,7 @@ def test_a_series_that_begins_to_move_has_a_change_there():
     days = [datetime(2026, 1, 1) + timedelta(days=i) for i in range(365)]
     text = digest_series([0 if t < datetime(2026, 7, 1) else 40 + round(rng.gauss(0, 4)) for t in days], days, name="sold")
     assert "Unchanging: 0 from 2026-01-01 to 2026-06-30 (181 points)." in text
-    assert "Level shifts: at 2026-07-01 0 -> 4" in text
+    assert "Level shifts (mean of whole weeks): at 2026-07-01 0 -> 4" in text
 
 
 def test_many_stretches_are_shortened_when_there_is_no_room():
@@ -299,7 +299,7 @@ def prices(steps, wrong=()):
 @pytest.mark.parametrize("wrong", [[(50, 0.01)], [(3, 0.01)], [(118, 0.01)], [(197, 999.0)], [(50, 99.9), (90, 99.9), (150, 99.9)]])
 def test_a_wrong_reading_in_a_price_hides_no_change_and_makes_none(wrong):
     text = digest_series(*prices([(9.99, 120), (12.99, 80)], wrong))
-    assert line(text, "Level shifts") == "Level shifts: at 2026-05-01 9.99 -> 12.99." and "Trend changes" not in text
+    assert line(text, "Level shifts") == f"Level shifts (mean of whole weeks{' without outliers' * (wrong == [(118, 0.01)])}): at 2026-05-01 9.99 -> 12.99." and "Trend changes" not in text
     assert line(text, "Anomalies").count(" (z ") == len(wrong) and "Unchanging" not in text
     text = digest_series(*prices([(9.99, 200)], wrong))
     assert "Level shifts" not in text and "Trend changes" not in text and "Unchanging" not in text
@@ -307,7 +307,7 @@ def test_a_wrong_reading_in_a_price_hides_no_change_and_makes_none(wrong):
 
 def test_a_setting_that_is_changed_twice():
     text = digest_series(*prices([(20.0, 60), (21.5, 70), (19.0, 70)], [(10, 95.0)]))
-    assert line(text, "Level shifts") == "Level shifts: at 2026-03-02 20 -> 21.5; at 2026-05-11 21.5 -> 19."
+    assert line(text, "Level shifts") == "Level shifts (mean of whole weeks): at 2026-03-02 20 -> 21.5; at 2026-05-11 21.5 -> 19."
 
 
 def test_rare_events_that_become_common():
@@ -315,7 +315,7 @@ def test_rare_events_that_become_common():
     for seed in range(6):
         rng = random.Random(seed)
         [change] = profile_series([int(rng.random() < (0.02 if i < 600 else 0.4)) for i in range(1200)])["changes"]
-        assert change["kind"] == "level" and abs(change["index"] - 600) < 25 and change["before"] < 0.1 < 0.25 < change["after"]
+        assert change["kind"] == "level" and abs(change["index"] - 600) < 25 and change["before"] < 0.15 < 0.25 < change["after"]
 
 
 @pytest.mark.parametrize("start", [datetime(2026, 3, 1, 0, 17), datetime(2026, 3, 1, 0, 0, 30), datetime(2026, 3, 1, 23, 5)])
@@ -327,7 +327,7 @@ def test_a_series_that_begins_at_any_minute(start):
     for values in (shop(whole, 2, 0.4, lambda day: 1.5 if day >= 60 else 1.0), house(whole, 2, from_day=55), house(whole, 2)):
         as_read, as_whole = (profile_series(values, some) for some in (times, whole))
         assert [(c["index"], c["before"], c["after"]) for c in as_read["changes"]] == [(c["index"], c["before"], c["after"]) for c in as_whole["changes"]]
-        assert as_read["levels_of"] == as_whole["levels_of"] and as_read["anomaly_count"] == as_whole["anomaly_count"]
+        assert as_read["anomaly_count"] == as_whole["anomaly_count"]
 
 
 def test_more_at_most_hours_of_the_day_is_no_row_of_anomalies():
@@ -394,7 +394,9 @@ def test_a_level_of_its_own_at_the_end_is_a_change_and_no_wrong_reading(before, 
         rng = random.Random(seed)
         values = [10 + rng.gauss(0, 0.3) for _ in range(before)] + [14 + rng.gauss(0, 0.3) for _ in range(last)]
         text = digest_series(values)
-        assert line(text, "Level shifts").startswith(f"Level shifts: at #{before} ") and "Anomalies: none" in text and "Trend changes" not in text
+        most = max(10, (before + last) // 20)
+        assert line(text, "Level shifts").startswith(f"Level shifts (mean of {'up to ' * (last < most)}{most} points): at #{before} ")
+        assert "Anomalies: none" in text and "Trend changes" not in text
 
 
 def test_what_only_rounding_sets_apart_is_no_slope_and_no_change():

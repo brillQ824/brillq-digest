@@ -52,7 +52,7 @@ def test_the_frequency_of_the_grid():
     values = [round(50 + random.Random(i).gauss(0, 0.008) + (0.02 if i >= 480 else 0), 3) for i in range(960)]
     values[200] = 49.8
     text = digest_series(values, HOURS, name="Hz")
-    assert re.search(r"Level shifts: at 2026-03-2[01](?: \d\d:00)? (50\.00\d|49\.999|50) -> 50\.0(19|2|21)\.", text)
+    assert re.search(r"Level shifts \(mean of whole weeks\): at 2026-03-2[01](?: \d\d:00)? (50\.00\d|49\.999|50) -> 50\.0(19|2|21)\.", text)
     assert "min 49.8 at 2026-03-09 08:00; max 50.0" in text and "Anomalies: 2026-03-09 08:00 49.8 (z " in text
     assert re.search(r"Recent: last 96 points mean 50\.0(1\d|2\d?) vs 50\.0(1\d|2\d?) before", text)
     picture = draw_series(profile_series(values, HOURS), values, HOURS, text).svg()

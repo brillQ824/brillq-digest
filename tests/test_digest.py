@@ -119,7 +119,8 @@ def test_series_trend_season_shift_anomaly_and_gaps():
     assert profile["season"]["period"] == 24 and profile["season"]["name"] == "day"
     [change] = profile["changes"]
     shift_at = datetime.fromisoformat(change["at"])
-    assert change["kind"] == "level" and change["after"] - change["before"] == pytest.approx(40, abs=3)
+    a_week_of_the_rise = 0.02 * 168
+    assert change["kind"] == "level" and change["after"] - change["before"] == pytest.approx(40 + a_week_of_the_rise, abs=1)
     assert abs((shift_at - datetime(2024, 1, 1)).total_seconds() / 3600 - 1200) <= 30
     assert profile["anomalies"][0]["value"] == 900.0
     assert profile["gaps"] == 1 and profile["gap_points"] == 10

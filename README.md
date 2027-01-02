@@ -32,7 +32,7 @@
 <table>
   <tr>
     <td width="50%" valign="top"><b>🧮 Computed, not guessed</b><br>Ranges, quantiles, categories, correlations and outliers, worked out in code.</td>
-    <td width="50%" valign="top"><b>📈 Reads time series</b><br>Trend, rhythm, anomalies and lasting changes, each with its moment. Also where rows are missing, a meter stood still or nothing happens at night.</td>
+    <td width="50%" valign="top"><b>📈 Reads time series</b><br>Trend, rhythm with its high and low hours, anomalies and lasting changes, each with its moment. Also where rows are missing, a meter stood still or nothing happens at night.</td>
   </tr>
   <tr>
     <td width="50%" valign="top"><b>🌍 Numbers from anywhere</b><br><code>1.234,56 €</code>, <code>12,5 %</code>, <code>(1 200)</code>: the whole column tells how to read them, and units are kept.</td>
@@ -126,7 +126,7 @@ Use it whenever an agent has to reason about a CSV file, a data frame or a time 
 What a digest contains:
 
 - 📋 **tables:** type and unit of every column, missing values, distribution (quantiles, mean, standard deviation, outliers, skew, zeros), categories and their shares, date ranges and their regularity, correlations with the strong ones first, which category explains a numeric column, duplicate rows, and typical and extreme example rows;
-- 📈 **time series:** level, robust trend, seasonality, lasting changes of level and of pace with the hours they come from, anomalies, gaps, stretches in which a meter stood still, recent change and the shape of the curve as a dozen key points;
+- 📈 **time series:** level, robust trend, seasonality, the hours, days or months in which the values are usually high and low, lasting changes of level and of pace with the hours they come from, anomalies, gaps, stretches in which a meter stood still, recent change and the shape of the curve as a dozen key points;
 - 🔎 **how the data was read:** the decimal mark, values converted from another unit, numbers and dates that can mean two things, and what stands next to the rows.
 
 Every number in the digest is calculated from the data. The text fits a token budget you set, dropping the least important parts first. The budget covers the whole text, with its first line and every name in it. Names of tables and columns that are too long keep their beginning and their end. If not even the shortest digest fits, you hear about it: a `BudgetWarning` in Python, exit code 1 on the command line.
@@ -152,31 +152,33 @@ Example (first row): order_id=A100000, date=2025-01-01, region=North, units=21, 
 Example (highest discount_pct): order_id=A104999, date=2025-03-25, region=North, units=17, unit_price=29.9, discount_pct=10, revenue=457.47
 ```
 
-Three months of hourly traffic (2,160 points, about 28,000 tokens as raw rows) in fewer than 300 tokens:
+Three months of hourly traffic (2,160 points, about 28,000 tokens as raw rows) in fewer than 400 tokens:
 
 ```text
 Series requests_per_hour: 2,160 points, 2025-01-01 to 2025-03-31 23:00, every hour.
 Level: mean 496.2, median 497.5, std 82.58; min 320 at 2025-01-03; max 1290 at 2025-01-26 11:00; first 341, last 530.
 Trend: rising (robust slope 1.933 per day, last 216 points vs first 216 +36.4%).
 Seasonality: repeats every 24 points (one day), autocorrelation 0.94.
-Level shifts: at 2025-02-24 04:00 482.1 -> 541.4.
+Usual day (mean of each hour without anomalies, 6 key points): 00:00 413.2, 02:00 423.4, 09:00 552.9, 12:00 575.5, 14:00 567.8, 23:00 421.5.
+Level shifts (mean of whole weeks): at 2025-02-24 04:00 481.1 -> 544.3.
 Anomalies: 2025-01-26 11:00 1290 (z +62.1).
 Recent: last 216 points mean 578.3 vs 566.8 before (+2.0%).
 Shape of the mean over 4 days (5 key points): 2025-01-01 420.3, 2025-02-22 482.3, 2025-02-26 538.4, 2025-02-27 542.9, 2025-03-31 23:00 582.7.
 ```
 
-Three months of hourly readings of a house (2,149 points, about 32,000 tokens as raw rows) in fewer than 400 tokens. The meter stood still for two days, eleven hours were never sent, and from 25 February on a car is charged in the first hours of every night:
+Three months of hourly readings of a house (2,149 points, about 32,000 tokens as raw rows) in fewer than 500 tokens. The meter stood still for two days, eleven hours were never sent, and from 25 February on a car is charged in the first hours of every night:
 
 ```text
 Series house_kwh: 2,149 points, 2026-01-01 to 2026-03-31 23:00, every hour, 1 gap (11 points missing).
 Level: mean 0.6881, median 0.56, std 0.4491; min 0 at 2026-02-02; max 2.35 at 2026-03-04; first 0.47, last 0.54.
-Trend: rising (robust slope 0.004226 per day, last 216 points vs first 216 +50.7%).
+Trend: rising (robust slope 0.003929 per day, last 216 points vs first 216 +50.7%).
 Seasonality: repeats every 24 points (one day), autocorrelation 0.92.
+Usual day (mean of each hour without anomalies and unchanging values, 8 key points): 00:00 1.165, 03:00 1.167, 04:00 0.4583, 07:00 0.7124, 12:00 0.4426, 15:00 0.5174, 19:00 0.952, 23:00 0.5125.
 Unchanging: 0 from 2026-02-02 to 2026-02-03 23:00 (48 points).
-Level shifts (mean of whole days): at 2026-02-25 0.5829 -> 0.8775 (most of it at 00:00 to 03:00).
+Level shifts (mean of whole weeks): at 2026-02-25 0.5829 -> 0.8781 (most of it at 00:00 to 03:00).
 Anomalies: 2026-02-02 19:00 0 (z -13.4).
 Recent: last 216 points mean 0.888 vs 0.8856 before (+0.3%).
-Shape of the mean over 4 days (8 key points): 2026-01-01 0.5848, 2026-01-31 0.5911, 2026-02-02 0.2912, 2026-02-04 0.2894, 2026-02-06 0.5851, 2026-02-23 0.581, 2026-02-27 0.8739, 2026-03-31 23:00 0.8874.
+Shape of the mean over 4 days (7 key points): 2026-01-01 0.5848, 2026-01-31 0.5911, 2026-02-04 0.5534, 2026-02-06 0.5851, 2026-02-23 0.581, 2026-02-27 0.8739, 2026-03-31 23:00 0.8874.
 ```
 
 The car is one change of the days, told with its hours, and not an anomaly on each of 35 nights. All three examples use the made-up data of the built-in demo (`brillq_digest.demo.orders_csv()`, `traffic_series()` and `meter_series()`), so they can be reproduced exactly.
@@ -184,7 +186,7 @@ The car is one change of the days, told with its hours, and not an anomaly on ea
 A lasting change can be a step or a turn of the trend. In the [monthly count of British drivers killed or seriously injured](https://github.com/alan-turing-institute/TCPD/tree/master/datasets/seatbelts) from 1969 to 1984, seat belts became compulsory at the end of January 1983:
 
 ```text
-Level shifts: at 1973-11-01 2053 -> 1799; at 1983-02-01 1625 -> 1278.
+Level shifts (mean of whole years): at 1973-11-01 2053 -> 1799; at 1983-02-01 1625 -> 1278.
 ```
 
 The first step falls into the oil crisis of 1973.
@@ -258,12 +260,14 @@ JSON may be a list of objects or of lists, JSON Lines, an object of columns, or 
 - **Dates** are read in ISO and the common orders of day and month, a column in one order. When every date fits both, the other columns decide, then you; otherwise the day comes first and the digest says that it is open. Dates with different time zones are given in UTC.
 - **Outliers** in tables lie more than three interquartile ranges beyond the quartiles. The digest gives their number, the limit and the three farthest.
 - **Figures** are written with four significant digits, or with as many as it takes to show a tenth of the spread of the values: the frequency of a grid reads 50.021 Hz and an air pressure 1013.24 hPa, not the same number all day.
-- **Trend** is the Theil-Sen slope, the median of the slopes between all pairs of points, which outliers do not pull. In a series with a rhythm it is the slope of whole cycles, and the two ends that are compared are whole cycles as well: the hour at which a series happens to stop says nothing about its trend.
-- **Seasonality** is the strongest autocorrelation peak after removing the linear trend, tried at the natural periods of the time step (day and week for hourly data, week, month and year for daily data). The curve has to dip and rise again, so neighbours that are alike are not taken for a rhythm, and neither are levels that go up and down. Every point keeps its place in time, so rows that are missing shift nothing and a few gaps hide no rhythm.
-- **Lasting changes** are the joints between straight lines. The series without its season and its extreme values is laid out in as many straight pieces as it supports, by least squares. A joint counts when one line through both pieces would leave clearly more behind than two, allowing for the length of the pieces and for how much neighbouring points resemble each other, and when the move is large enough to be seen in the whole. Where one joint does as well as two close ones, as at a sudden jump, one is told. A step between two parallel pieces is a level shift, a bend a change of trend. `sensitivity` says how plain a change has to be: `low` tells few and sure ones, `high` also those that many people would pass over. A budget that has no room for all keeps the plainest ones and gives the number of the others. A jump has to show in the levels that are told on both sides of it: it is at least a hundredth of the spread of all values and a tenth of the spread around these levels. A joint at which the levels are alike is a bend when one bent line does nearly as well, it stays as a turn of the trend when the other joints do not hold without it, and it is nothing otherwise.
-- **Whole days** are compared, and the digest says so, where points say little. Where a third of the values rest at one value, as in a shop at night or on a solar roof, a day counts by what its hours usually bring. Where something runs at the same hours from one day on, as a car that is charged every night, it is one change of the days, told with the hours most of it comes from. Both take twelve whole days or more.
+- **Trend** is the Theil-Sen slope, the median of the slopes between all pairs of points, which outliers do not pull. In a series with a rhythm it is the slope of whole cycles, and the two ends that are compared are whole cycles as well: the hour at which a series happens to stop says nothing about its trend. A series is rising or falling when this slope moves it by more than half a standard deviation, that of the values without their rhythm: day and night lie far apart in a series that goes nowhere as well.
+- **Seasonality** is the strongest autocorrelation peak after removing the linear trend, tried at the natural periods of the time step (day and week for hourly data, week, month and year for daily data). The curve has to dip and rise again, so neighbours that are alike are not taken for a rhythm, and neither are levels that go up and down. Next to the top of a smooth curve, such as a temperature that is read every minute, noise decides which distance fits best, so the curve is compared with distances that are a twenty-fourth of the period away. Every point keeps its place in time, so rows that are missing shift nothing and a few gaps hide no rhythm. Rows with the same time share one place; when they are more than one in ten, the calendar is not used. Hours are those of the times that the digest shows, so a year of local time keeps them over its days of 23 and 25 hours.
+- **Usual day, week and year** are plain means: of each hour, of whole days of the week, of each month. A rhythm of a day is told by its hours, one of a week by its days and hours, one of a year by its months. The line names what is left out, because it would mislead: anomalies, unchanging stretches, and the trend where it moves a mean by more than a twentieth of the distance between the highest and the lowest, as a strong rise lifts the last months of every year. Of a day it tells up to eight hours that keep its shape, always with the highest and the lowest.
+- **Lasting changes** are the joints between straight lines. The series without its season and its extreme values is laid out in as many straight pieces as it supports, by least squares. A joint counts when one line through both pieces would leave clearly more behind than two, allowing for the length of the pieces and for how much neighbouring points resemble each other, and when the move is large enough to be seen in the whole. Where one joint does as well as two close ones, as at a sudden jump, one is told. A step between two parallel pieces is a level shift, a bend a change of trend. `sensitivity` says how plain a change has to be: `low` tells few and sure ones, `high` also those that many people would pass over. A budget that has no room for all keeps the plainest ones and gives the number of the others. What goes up or down smoothly, as the sales of a shop do before winter, is a bend and no step: a step comes from one point to the next, or a smooth curve through the points around it fits clearly better with it than without. Where a day or a week repeats, a year may hide in the values, and a step in doubt is not told. Elsewhere a single one in doubt is told as a step. A slope between readings of a day counts when it holds for two days or more, and a pause of a day and a half is two steps. A joint at which the levels are alike is a bend when one bent line does nearly as well, it stays as a turn of the trend when the other joints do not hold without it, and it is nothing otherwise.
+- **The levels beside a shift** are plain means of the values in the file, so anyone can compute them again. The line says of what: of whole weeks right before and after it (one to four of them, a twentieth of the series), of whole days or whole cycles where no week fits, and elsewhere of ten points, or a twentieth of them in a longer series. A level ends at the next change, and a short one between two changes is one mean for both. Nothing is left out but a wrong reading, one that is farther from all usual values than these are from each other, and then the line adds `without outliers`. A shift that these means do not show is not told.
+- **Whole days** are compared where points say little. Where the rhythm is a week, each day is compared without what is usual on its day of the week, so a holiday is an anomaly and no change. Where a third of the values rest at one value, as in a shop at night or on a solar roof, a day counts by what its hours usually bring. Where something runs at the same hours from one day on, as a car that is charged every night, it is one change of the days, told with the hours most of it comes from. All of this takes twelve whole days or more.
 - **Unchanging** stretches are places where one value stands still far longer than it usually does, as when a meter fails: at least six points, and three times as long as the longest of the usual ones. They are told with their first and last moment, and they make neither a trend nor a change of level.
-- **Anomalies** are points at least five robust standard deviations away from the median of the points around them, a tenth of the series, without the trend and the seasonal pattern. What nine of ten points stay within counts as usual. Neighbouring points are one event, told by the farthest of them. The slope that the series has in most places is taken out first, so the steps of a price that climbs are none. A level of its own at an end is none either, and neither is what runs at its usual hours.
+- **Anomalies** are points at least five robust standard deviations away from the median of the points around them, a tenth of the series, without the trend and the seasonal pattern. What nine of ten points stay within counts as usual, and an hour at which the values lie farther apart, as in the evening of a house, has a standard deviation of its own. Neighbouring points are one event, told by the farthest of them. The slope that the series has in most places is taken out first, so the steps of a price that climbs are none. A level of its own at an end is none either, and neither is what runs at its usual hours.
 - **Shape** keeps the points that best preserve the curve (Ramer-Douglas-Peucker): of the rolling median, and in a series with a rhythm of the mean over whole cycles.
 - **Group effects** report when a category explains at least 10% of the variance of a numeric column, also after allowing for the number of categories.
 
@@ -291,6 +295,8 @@ The estimate cuts a text where the tokenizer of GPT-4o cuts it, so numbers, spac
 - Columns with mixed types are described by their dominant type.
 - In a series that grows many times over, ordinary swings near its end can look unusual. Digest the logarithm of such values.
 - A series that wanders, such as a price, has stretches that look like lasting changes, and short ones more so. A step as small as the usual spread of the values is mostly not told. `--sensitivity` moves the limit in either direction.
+- In daily values with a rhythm of a week, the year is not taken out. Its course is told as changes of trend, and a step that comes while the year moves the values as much is mostly missed. A cold spell of some weeks in the load of a heat pump can be told as a level shift.
+- The year in daily temperatures is named when it stands out from the weather. Where the days of one month differ as much as summer and winter do, it can be missed, and its course is told as changes of trend or of level.
 - Whole days are compared from twelve of them on. The last points of a series at a level of their own are a level shift when they are at least a twenty-fifth of the series; fewer read as a turn of the trend with an anomaly.
 - A column of numbers such as `1.234` can be thousands or decimals. Digest says so; only you can settle it.
 - Seasonality without a time column is searched up to a period of 400 points, in series longer than 3,000 points on the latest 3,000.

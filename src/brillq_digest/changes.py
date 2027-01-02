@@ -7,6 +7,7 @@ hangs on the one before it, as in a share price, two lines fit better than one b
 A jump can lie between two cuts that are so close that no third fits in. Where one cut does as well as they do and
 all the others hold beside it, it takes their place. And a jump has to be seen in the levels on both sides of it: where
 they are alike, the cut is a corner or nothing. Only a turn of the trend that the other cuts lean on stays as one.
+What goes up or down smoothly, as sales do before winter, is no jump either: a smooth curve has to miss it.
 """
 
 from __future__ import annotations
@@ -22,6 +23,8 @@ from .stats import quantile, rolling_median, usual_distance, usual_level
 CUTS = 8  # at most
 PLACES = 100  # tried first; then every place next to the best of them
 FEWEST = 12  # points in which a change can be seen
+JUMP = 5.5  # how much better a smooth curve has to fit with a jump than without one: about the square of a t-value
+CURVE = 60  # points at least, on each side of a jump, through which this curve is laid
 
 
 class Rule(NamedTuple):
@@ -150,11 +153,7 @@ def _strength(lines: _Lines, without: Sequence[int], ends: Sequence[int], rule: 
     n, one, two = ends[-1] - ends[0], lines.pieces(without), lines.pieces(ends)
     gain = math.log((one + lines.rounding) / (two + lines.rounding))
     move = math.sqrt(max(one - two, 0.0) / n / lines.variance)
-    hanging = 0.0  # how closely a value hangs on the one before it: the correlation of what the lines leave
-    if two > lines.rounding:
-        hanging = sum(p * q for a, b in pairwise(ends) for p, q in pairwise(lines.apart(a, b))) / two
-        hanging = min(max((hanging + 4 / n) / max(1 - 8 / n, 0.25), 0.0), 1.0)  # the lines take a part of it away
-        hanging = min(hanging + 1.3 * math.sqrt((1 - hanging * hanging) / n) + 1.3 / n, 1.0)  # and it is an estimate
+    hanging = _hanging(sum(p * q for a, b in pairwise(ends) for p, q in pairwise(lines.apart(a, b))), two, n) if two > lines.rounding else 0.0
     alone = max(n - 6, 0) * (1 - hanging) / (1 + hanging)  # as many points that do not hang together tell as much
     places = math.log(lines.n / n)
     many, few = rule.many + 2.1 * places, rule.few + 0.33 * places
@@ -213,6 +212,52 @@ def _turns(lines: _Lines, a: int, cut: int, b: int, apart: float) -> bool:
     return min(xx, xx2) > 1e-12 and abs(xy2 / xx2 - xy / xx) * shorter >= apart
 
 
+def _hanging(alike: float, left: float, n: int) -> float:
+    """How closely a value hangs on the one before it: the correlation of what ``n`` points leave, from the sum ``alike`` of
+    the products of neighbours and the sum ``left`` of the squares. What was fitted takes a part of it away, and it is an
+    estimate."""
+    hanging = min(max((alike / left + 4 / n) / max(1 - 8 / n, 0.25), 0.0), 1.0)
+    return min(hanging + 1.3 * math.sqrt((1 - hanging * hanging) / n) + 1.3 / n, 1.0)
+
+
+def _jumps(lines: _Lines, a: int, cut: int, b: int, size: float, around: int) -> bool:
+    """Whether the values between two other cuts a and b jump at this one by half of ``size`` or more, or go up and down
+    smoothly. They jump when they do so from one point to the next, five times as far as they usually move, or when a curve
+    of the third degree through the points around it leaves clearly more without a jump than with one. ``around`` are the
+    points on each side that told the levels."""
+    a, b = max(a, cut - max(CURVE, 2 * around)), min(b, cut + max(CURVE, 2 * around))
+    moves = [(q - p) / size for p, q in pairwise(lines.py[a:b])]
+    if moves[cut - a - 1] >= max(0.5, 5 * quantile(sorted(map(abs, moves)), 0.5)):
+        return True
+    middle, half = lines.px[cut], max(lines.px[b - 1] - lines.px[cut], lines.px[cut] - lines.px[a]) or 1.0
+    at, rest, jump = [(x - middle) / half for x in lines.px[a:b]], lines.py[a:b], [0.0] * (cut - a) + [1.0] * (b - cut)
+
+    def without(row: list[float], curves: Sequence[Sequence[float]]) -> list[float]:
+        """What is left of a row when its share of each curve is taken out."""
+        for curve in curves:
+            shared = math.fsum(p * q for p, q in zip(row, curve))
+            row = [p - shared * q for p, q in zip(row, curve)]
+        return row
+
+    curves: list[list[float]] = []
+    for power in range(4):
+        curve = without([x**power for x in at], curves)
+        long = math.sqrt(math.fsum(p * p for p in curve))
+        if long > 1e-6:  # a few times that repeat do not make a curve of this degree
+            curves.append([p / long for p in curve])
+    rest, jump = without(rest, curves), without(jump, curves)
+    squares = math.fsum(p * p for p in jump)
+    if squares < 1e-9:  # the curve can jump there itself
+        return True
+    height = math.fsum(p * q for p, q in zip(rest, jump)) / squares
+    left = [p - height * q for p, q in zip(rest, jump)]
+    one, two = (math.fsum(p * p for p in row) for row in (rest, left))
+    if two <= lines.rounding:
+        return one > lines.rounding
+    hanging = _hanging(math.fsum(p * q for p, q in pairwise(left)), two, b - a)
+    return 2 * height / size >= 1 and math.log(one / two) * max(b - a - 8, 0) * (1 - hanging) / (1 + hanging) >= JUMP
+
+
 def _calm(values: Sequence[float]) -> list[float]:
     """The values, those far from the ones around them put back among them: a spike is no lasting change. Where most
     values are the same as the ones around them, as in a list of prices, what is far follows from the others."""
@@ -229,6 +274,14 @@ def from_pieces(xs: Sequence[float], ys: Sequence[float], changes: Sequence[Chan
     return [d * lines.height for a, b in pairwise([0, *(change.at for change in changes), lines.n]) for d in lines.apart(a, b)]
 
 
+def jumps_at(xs: Sequence[float], ys: Sequence[float], a: int, at: int, b: int, near: int) -> bool:
+    """Whether the values between two other changes a and b jump at this one, and do not go up or down smoothly. ``near``
+    points tell the levels on each side."""
+    lines = _Lines(xs[a:b], _calm(ys[a:b]))
+    size = usual_level(ys[at : min(b, at + near)]) - usual_level(ys[max(a, at - near) : at])
+    return size != 0 and _jumps(lines, 0, at - a, b - a, size / lines.height, near)
+
+
 def least_jump(ys: Sequence[float], sensitivity: str = "normal") -> float:
     """How far apart the levels on both sides of a jump have to be to show it."""
     calm = _calm(ys)
@@ -236,9 +289,12 @@ def least_jump(ys: Sequence[float], sensitivity: str = "normal") -> float:
     return 1.5 * SENSITIVITY[sensitivity].move * math.sqrt(math.fsum((y - middle) ** 2 for y in calm) / len(calm))
 
 
-def lasting_changes(xs: Sequence[float], ys: Sequence[float], sensitivity: str = "normal", near: int = 0, jumps: bool = False) -> list[Change]:
+def lasting_changes(xs: Sequence[float], ys: Sequence[float], sensitivity: str = "normal", near: int = 0, held: int = 0,
+                    year: bool = False, jumps: bool = False) -> list[Change]:
     """The lasting changes of level and of trend, in their order. ``xs`` are the places of the values in time. Levels are
-    those of ``near`` points, or of a twentieth of them. With ``jumps``, every change is one of level."""
+    those of ``near`` points, or of a twentieth of them. The slopes on both sides of a change of trend hold for ``held``
+    points at least. A change of level is a jump and no smooth course. In doubt, one that stands alone is told all the
+    same, unless a ``year`` may hide in the values. With ``jumps``, every change is one of level."""
     if sensitivity not in SENSITIVITY:
         raise ValueError(f"the sensitivity is one of {', '.join(SENSITIVITY)}, not {sensitivity!r}")
     rule, n = SENSITIVITY[sensitivity], len(ys)
@@ -278,18 +334,26 @@ def lasting_changes(xs: Sequence[float], ys: Sequence[float], sensitivity: str =
         for (_, a), (kind, cut), b, strength in zip([("", 0), *told], told, [*cuts[1:], lines.n], strengths):
             found.append(Change(place(a, cut, b) if kind == "level" else cut * step, kind, strength, moved))
         ends = [0, *(change.at for change in found), n]
+        brief = [k for k, (a, at, b) in enumerate(zip(ends, ends[1:], ends[2:])) if found[k].kind == "trend" and min(at - a, b - at) < held]
+        if brief:
+            del cuts[min(brief, key=lambda k: strengths[k])]
+            _settle(lines, cuts, least)
+            continue
         levels = [(usual_level(ys[max(a, at - around) : at]), usual_level(ys[at : min(b, at + around)])) for a, at, b in zip(ends, ends[1:], ends[2:])]
-        k = next((k for k, (old, new) in enumerate(levels) if found[k].kind == "level" and abs(new - old) < moved), None)
+        k = next((k for k, (a, cut, b, (old, new)) in enumerate(zip([0, *cuts], cuts, [*cuts[1:], lines.n], levels)) if found[k].kind == "level"
+                  and (abs(new - old) < moved or not _jumps(lines, a, cut, b, (new - old) / lines.height, around // step))), None)
         if k is None:
             break
         a, b = [0, *cuts][k], [*cuts, lines.n][k + 1]
         if not jumps and _bends(lines, a, cuts[k], b, least):
             alike.add(cuts[k])
             continue
+        if len(cuts) == 1 and not year and abs(levels[k][1] - levels[k][0]) >= moved:
+            break  # without it, nothing would tell that the levels differ
         fewer = _settle(lines, [*cuts[:k], *cuts[k + 1 :]], least)
         # a turn of the trend that the other cuts lean on stays: without it they would go as well
         if not jumps and fewer and _turns(lines, a, cuts[k], b, moved / lines.height) and min(_strengths(lines, fewer, rule)) < 1:
             turns.add(cuts[k])
         else:
             cuts = fewer
-    return found
+    return found if cuts else []  # when the last one was dropped, it is still in the list

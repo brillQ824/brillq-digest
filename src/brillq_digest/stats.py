@@ -6,7 +6,7 @@ import math
 import random
 from bisect import bisect_left, insort
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from functools import cache
 from itertools import combinations, pairwise
 from operator import mul
@@ -266,7 +266,11 @@ def best_period(values: Sequence[float], candidates: Sequence[int] | None = None
     for lag in lags:
         if not score(lag) >= minimum or (best and alike(lag) < alike(best[0]) + 0.02):
             continue
-        peak = not (score(lag - 1) > score(lag) or score(lag + 1) > score(lag))
+        # next to the top of a smooth day in minutes the noise decides which lag is the highest: those an hour away may be a
+        # little higher, those two hours away may not
+        apart = max(1, lag // 24) if known else 1
+        beside = ((apart, 0.04), (2 * apart, 0.0)) if apart > 1 else ((1, 0.0),)
+        peak = not any(alike(lag + side * away) > alike(lag) + above for away, above in beside for side in (-1, 1))
         dip = min(score(max(1, lag * k // 12)) for k in (3, 4, 6, 8, 9))
         if peak and score(lag) >= dip + 0.05:
             best = lag, score(lag)
@@ -303,9 +307,9 @@ def running_sums(values: Sequence[float]) -> tuple[list[float], list[float]]:
     return sums, lost
 
 
-def rdp(points: list[tuple[float, float]], keep: int, slight: float = 0.0) -> list[int]:
-    """Indices of at most ``keep`` points that best preserve the shape (Ramer-Douglas-Peucker). Those that are only
-    ``slight`` away from the line between the others are left out."""
+def rdp(points: list[tuple[float, float]], keep: int, slight: float = 0.0, always: Collection[int] = ()) -> list[int]:
+    """Indices of at most ``keep`` points that best preserve the shape (Ramer-Douglas-Peucker), the first, the last and
+    those in ``always`` among them. Those that are only ``slight`` away from the line between the others are left out."""
     n = len(points)
     if n <= keep:
         return list(range(n))
@@ -321,8 +325,7 @@ def rdp(points: list[tuple[float, float]], keep: int, slight: float = 0.0) -> li
             return math.hypot(x0 - x1, y0 - y1)
         return abs(dy * x0 - dx * y0 + x2 * y1 - y2 * x1) / math.hypot(dx, dy)
 
-    chosen = {0, n - 1}
-    queue = [(0, n - 1)]
+    chosen = {0, n - 1, *always}
     candidates: list[tuple[float, int, int, int]] = []
 
     def split(a: int, b: int) -> None:
@@ -333,7 +336,8 @@ def rdp(points: list[tuple[float, float]], keep: int, slight: float = 0.0) -> li
         if abs(y0 - y1 - (y2 - y1) * (x0 - x1) / ((x2 - x1) or 1.0)) > slight:
             candidates.append((best_d, -best_i, a, b))
 
-    split(*queue[0])
+    for a, b in pairwise(sorted(chosen)):
+        split(a, b)
     while len(chosen) < keep and candidates:
         candidates.sort()
         _d, i, a, b = candidates.pop()

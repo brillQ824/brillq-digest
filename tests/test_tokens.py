@@ -6,6 +6,7 @@ import random
 import sys
 import warnings
 from datetime import datetime, timedelta
+from functools import partial
 from types import ModuleType
 
 import pytest
@@ -22,7 +23,8 @@ from brillq_digest import (
 )
 from brillq_digest.cli import main
 from brillq_digest.demo import orders_csv, traffic_series
-from brillq_digest.series import render_several
+from brillq_digest.series import render_series, render_several
+from brillq_digest.table import profile_table, render_table
 from brillq_digest.tokens import NAME_LENGTH, NAME_TOKENS, call, most_tokens, name_some, shorten
 
 VALUES, TIMES = traffic_series()
@@ -30,7 +32,7 @@ TEXTS = {  # and how many tokens they are for GPT-4o (o200k_base)
     "a table as CSV": (orders_csv(), 125272),
     "its digest": (digest_table(orders_csv(), budget=600, name="orders.csv"), 464),
     "a series as rows": ("\n".join(f"{t},{v}" for t, v in zip(TIMES, VALUES)), 28080),
-    "a digest of a series": (digest_series(VALUES, TIMES, name="requests_per_hour"), 288),
+    "a digest of a series": (digest_series(VALUES, TIMES, name="requests_per_hour"), 363),
     "rows as JSON": ('[{"city":"Oslo","price":12.5,"tags":["new","red"]},{"city":"Bergen","price":1400,"tags":[]}]' * 20, 660),
     "signs outside ASCII": ("\u2192 \u2022 \u2013 \u2014 \u2026 \u2265 \u2264 \u20ac \u00a3 \u00a5", 10),
     "English": ("The quick brown fox jumps over the lazy dog, and nobody in the village was surprised.", 18),
@@ -93,6 +95,25 @@ def test_a_digest_fills_the_budget_that_a_tokenizer_counts(budget):
         assert 0.85 * budget < len(text) <= budget
         assert 0.5 * budget < len(digest_table_series(wide(), "day", budget=budget, tokens=per_character)) <= budget
         assert len(digest_series(VALUES, TIMES, budget=budget, tokens=per_character)) <= budget
+
+
+@pytest.mark.parametrize("tokens", ["digits", TokenCounter("two characters a token", lambda text: -(-len(text) // 2))], ids=["digits", "own"])
+def test_no_budget_leaves_a_digest_almost_empty(tokens):
+    """A count that is higher than the estimate lets the first layouts pass the budget. The search goes on until one fits
+    that says more than the first line."""
+    table, series = profile_table(orders_csv()), profile_series(VALUES, TIMES)
+    for render in (partial(render_table, table, name="orders.csv"), partial(render_series, series)):
+        whole = count_tokens(render(10**6, tokens=tokens), tokens)
+        for budget in range(75, 700, 4):
+            used = count_tokens(render(budget, tokens=tokens), tokens)
+            assert min(budget, whole) / 2 < used <= budget
+
+
+def test_a_digest_that_takes_the_last_token_is_done():
+    asked = []
+    exact = TokenCounter("all of it", lambda text: asked.append(text) or 500)
+    table = {"time": TIMES, "a": VALUES, "b": VALUES}
+    assert digest_table_series(table, "time", budget=500, tokens=exact) == asked[0] and len(set(asked)) == 1
 
 
 def test_a_digest_that_tells_everything_is_not_laid_out_again():
@@ -247,13 +268,14 @@ def busy():
 
 def test_a_smaller_budget_shortens_lists_before_it_drops_a_finding():
     seen = []
-    for budget in (1000, 400, 360, 300, 250, 220):
+    for budget in (1000, 460, 420, 350, 300, 220):
         text = digest_series(*busy(), name="load", budget=budget)
         assert most_tokens(text) <= budget
-        assert "Seasonality: " in text and "Level shifts: " in text and "Anomalies: " in text
+        assert "Seasonality: " in text and "Level shifts (mean of whole weeks): " in text and "Anomalies: " in text
         points = [int(line.split("(")[1].split(" ")[0]) for line in text.split("\n") if line.startswith("Shape")]
-        seen.append((sum(points), text.count("(z "), "Recent: " in text, "median" in text))
-    assert seen == [(5, 6, True, True), (3, 6, True, True), (0, 6, True, True), (0, 3, True, True), (0, 3, False, True), (0, 1, False, False)]
+        [usual] = [line.count(":00 ") for line in text.split("\n") if line.startswith("Usual day")]
+        seen.append((usual, sum(points), text.count("(z "), "Recent: " in text, "median" in text))
+    assert seen == [(6, 5, 6, True, True), (6, 3, 6, True, True), (6, 0, 6, True, True), (4, 0, 3, True, True), (2, 0, 3, False, True), (2, 0, 1, False, False)]
     with pytest.warns(BudgetWarning, match="more than the budget of 1$"):
         assert digest_series(*busy(), budget=1) == "Series: 2,160 points."
 
