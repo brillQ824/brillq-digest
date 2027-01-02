@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import errno
+import io
 import json
 import os
 import re
@@ -283,12 +284,13 @@ def explain(error: BaseException) -> str:
     name = None if path is None else one_line(path)
     if isinstance(error, FileNotFoundError):
         return f"no such file or folder: {name}"
-    if isinstance(error, IsADirectoryError) or (isinstance(error, PermissionError) and path and os.path.isdir(path)):
+    folder = path is not None and os.path.isdir(path)
+    if isinstance(error, IsADirectoryError) or (isinstance(error, PermissionError) and folder and os.name == "nt" and error.filename2 is None):
         return f"{name} is a folder, a file is expected"  # Windows calls it a missing permission
     if isinstance(error, NotADirectoryError):
         return f"{name} is not a folder"
     if isinstance(error, PermissionError):
-        return f"no permission to open {name}"
+        return f"no permission to {'change' if folder else 'open'} {name}"
     if isinstance(error, json.JSONDecodeError):
         return f"the input is not valid JSON ({error.msg} at line {error.lineno}, column {error.colno})"
     if isinstance(error, UnicodeDecodeError):
@@ -309,11 +311,12 @@ def explain(error: BaseException) -> str:
 
 
 class _Lasting:
-    """Standard output that goes on when its reader is gone, as after ``| head``. What is written from then on goes
-    nowhere, and the command still ends with the exit code of what it found."""
+    """Standard output or standard error that goes on when its reader is gone, as after ``| head``, or when there never
+    was one, as after ``>&-``. What is written from then on goes nowhere, and the command still ends with the exit code
+    of what it found."""
 
     def __init__(self, stream: Any) -> None:
-        self._stream, self._gone = stream, False
+        self._stream, self._gone = stream if stream is not None else io.StringIO(), stream is None
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._stream, name)
@@ -342,7 +345,7 @@ def run_cli(main: Callable[[list[str]], int], prog: str, argv: Sequence[str] | N
             intro: Callable[[], int] | None = None, demo: Callable[[str | None], int] | None = None) -> int:
     """Run a command line entry point and answer bad input with a message instead of a traceback."""
     args = list(sys.argv[1:] if argv is None else argv)
-    out = sys.stdout
+    out, err = sys.stdout, sys.stderr
     debug = prog.split("-")[0].upper() + "_DEBUG"
     stream: Any
     for stream in (sys.stdout, sys.stderr):  # a character the output cannot show becomes "?", never an error
@@ -350,7 +353,7 @@ def run_cli(main: Callable[[list[str]], int], prog: str, argv: Sequence[str] | N
             if "utf" not in (getattr(stream, "encoding", "") or "").lower():
                 stream.reconfigure(errors="replace")
     try:
-        sys.stdout = _Lasting(out)
+        sys.stdout, sys.stderr = _Lasting(out), _Lasting(err)
         if not args and intro is not None:
             return intro()
         if args[:1] == ["demo"] and demo is not None:
@@ -371,6 +374,7 @@ def run_cli(main: Callable[[list[str]], int], prog: str, argv: Sequence[str] | N
         echo(f"{prog}: {message}", file=sys.stderr)
         return 2
     finally:
-        with contextlib.suppress(Exception):  # a reader that is gone is met here and not when Python exits
-            sys.stdout.flush()
-        sys.stdout = out
+        for stream in (sys.stdout, sys.stderr):
+            with contextlib.suppress(Exception):  # a reader that is gone is met here and not when Python exits
+                stream.flush()
+        sys.stdout, sys.stderr = out, err

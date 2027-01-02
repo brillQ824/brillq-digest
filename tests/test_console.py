@@ -266,9 +266,14 @@ def test_an_error_that_nobody_foresaw_is_one_line_that_says_how_to_see_more(caps
         console.run_cli(broken, "brillq-digest", ["x"])
 
 
-def test_a_folder_that_windows_refuses_to_open_is_called_a_folder(tmp_path):
-    said = console.explain(PermissionError(13, "Permission denied", str(tmp_path)))
-    assert said == f"{tmp_path} is a folder, a file is expected"
+def test_a_folder_that_windows_refuses_to_open_is_called_a_folder(tmp_path, monkeypatch):
+    refused = PermissionError(13, "Permission denied", str(tmp_path))
+    with monkeypatch.context() as patched:
+        patched.setattr(console.os, "name", "nt")
+        assert console.explain(refused) == f"{tmp_path} is a folder, a file is expected"
+        moving = console.explain(PermissionError(13, "Permission denied", str(tmp_path), 5, "elsewhere"))
+        patched.setattr(console.os, "name", "posix")
+        assert moving == console.explain(refused) == f"no permission to change {tmp_path}"  # not a file by mistake
 
 
 def test_the_entry_point_answers_interruptions(capsys):
@@ -337,6 +342,32 @@ def test_a_real_pipe_whose_reader_left_keeps_the_exit_code():
     run.stdout.close()
     assert (run.wait(timeout=60), run.stderr.read()) == (1, b"")
     run.stderr.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a stream is closed otherwise there")
+@pytest.mark.parametrize(("closed", "said"), [(1, b"ERROR one finding\nreport saved\n"), (2, b"ERROR one finding\n"), (0, b"ERROR one finding\nreport saved\n")])
+def test_a_stream_that_is_closed_from_the_start_does_not_change_the_exit_code(closed, said):
+    """As after ``check FILE >&-`` or ``2>&-``: Python has no stream at all then."""
+    program = ("import os, sys; from brillq_digest import _console\n"
+               "def main(args):\n    print('ERROR one finding')\n    _console.echo('report saved', file=sys.stderr)\n    return 1\n"
+               "sys.exit(_console.run_cli(main, 'brillq-digest', ['x']))")
+    start = f"import os, sys; os.close({closed}); os.execv(sys.executable, [sys.executable, '-c', {program!r}])"
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
+    run = subprocess.run([sys.executable, "-c", start], capture_output=True, env=env, timeout=60)
+    assert (run.returncode, run.stdout + run.stderr) == (1, said if closed != 1 else b"report saved\n")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="a pipe whose reader left is told otherwise there")
+def test_messages_that_nobody_reads_do_not_change_the_exit_code():
+    program = ("import sys; from brillq_digest import _console\n"
+               "def main(args):\n    sys.stdin.read(1)\n    _console.echo('report saved', file=sys.stderr)\n    return 0\n"
+               "sys.exit(_console.run_cli(main, 'brillq-digest', ['x']))")
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(p for p in sys.path if p))
+    run = subprocess.Popen([sys.executable, "-c", program], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=env)
+    run.stderr.close()
+    run.stdin.write(b"x")
+    run.stdin.close()
+    assert run.wait(timeout=60) == 0
 
 
 def test_a_stream_that_cannot_be_reconfigured_is_left_alone(monkeypatch):
