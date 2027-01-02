@@ -127,17 +127,23 @@ def _digest(args: argparse.Namespace) -> int:
         if wanted not in columns:
             raise ValueError(f"no column {wanted!r}; the columns are {', '.join(columns)}")
     numbers, order = read_columns(columns, args.decimal), day_order(columns) if args.day_first is None else args.day_first
-    values, others = (args.values, []) if args.values else numeric_columns(columns, numbers, args.time_column)
+    numeric, rest = numeric_columns(columns, numbers, args.time_column)
+    values, others = (args.values, []) if args.values else (numeric, rest)
     times = columns[args.time_column] if args.time_column else None
     profiles = [profile_series(numbers[v], times, name=v, sensitivity=args.sensitivity, day_first=order) for v in values]
     if args.report:
         _series_report(args, counter, numbers, None if times is None else datetimes(times, order)[0], profiles)
+    code = 0
     if not args.json:
-        return _print(render_several(profiles, args.budget, columns, others=others, tokens=counter), args.budget, counter)
-    echo(json.dumps(_plain(profiles), indent=2))
-    if others:
-        echo(f"brillq-digest: not numeric: {', '.join(others)}", file=sys.stderr)
-    return 0
+        code = _print(render_several(profiles, args.budget, columns, others=others, tokens=counter), args.budget, counter)
+    else:
+        echo(json.dumps(_plain(profiles), indent=2))
+        if others:
+            echo(f"brillq-digest: not numeric: {', '.join(others)}", file=sys.stderr)
+    dated = next((name for name in rest if len(name) < 200 and datetimes(columns[name][:50], order)[1] > 0.9), None)
+    if times is None and dated is not None:
+        echo(f'brillq-digest: "{dated}" holds dates; add --time "{dated}" and the digest says when things happened', file=sys.stderr)
+    return code
 
 
 def main(argv: list[str] | None = None) -> int:

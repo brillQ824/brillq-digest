@@ -247,6 +247,8 @@ brillq-digest table orders.csv --json
 curl -s https://api.example.com/orders | brillq-digest table -
 ```
 
+`--time` names the column with the dates. Without it the points are numbered, and a line on standard error says which column holds dates.
+
 A digest that is longer than its budget is printed with a warning, and the exit code is 1.
 
 JSON may be a list of objects or of lists, JSON Lines, an object of columns, or an answer that holds one list of objects next to other fields, as APIs send it.

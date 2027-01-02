@@ -145,3 +145,22 @@ def test_a_missing_file_and_a_folder_in_its_place_are_named_in_one_line(tmp_path
         assert main(["table", path]) == 2
         out, error = capsys.readouterr()
         assert out == "" and error.startswith(f"{PROG}: ") and words in error and error.count("\n") == 1
+
+
+def test_a_column_with_dates_is_named_when_no_time_is_given(tmp_path, capsys):
+    """Without the times a digest can only number the points, and the file often has them."""
+    def run(text, *more):
+        (tmp_path / "meter.csv").write_text(text, encoding="utf-8")
+        code = main(["series", str(tmp_path / "meter.csv"), *more])
+        said = capsys.readouterr()
+        return code, said.out, said.err
+
+    meter = "Data i godzina;Zu\u017cycie [kWh]\n" + "".join(f"{d:02d}.01.2026 12:00;{d},5\n" for d in range(1, 31))
+    hint = 'brillq-digest: "Data i godzina" holds dates; add --time "Data i godzina" and the digest says when things happened\n'
+    code, out, err = run(meter)
+    assert code == 0 and "at #0" in out and err == hint
+    assert run(meter, "--value", "Zu\u017cycie [kWh]")[2] == hint and run(meter, "--json")[2].endswith(hint)
+    code, out, err = run(meter, "--time", "Data i godzina")
+    assert code == 0 and "2026-01-01 12:00 to 2026-01-30 12:00, every day" in out and err == ""
+    assert run("place,kWh\n" + "Berlin,4\nWarsaw,5\n" * 9)[2] == ""
+    assert run("when,kWh\n" + "20260105,4\n20260106,5\n" * 9)[2].startswith('brillq-digest: "when" holds dates')
