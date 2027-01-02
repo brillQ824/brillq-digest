@@ -21,6 +21,7 @@
 </p>
 
 <p align="center">
+  <a href="https://brillq.today"><b>brillq.today</b></a> ·
   <a href="#-quick-start">Quick start</a> ·
   <a href="#-every-result-is-a-picture">Pictures and reports</a> ·
   <a href="#-side-by-side">Side by side</a> ·
@@ -311,7 +312,7 @@ The estimate cuts a text where the tokenizer of GPT-4o cuts it, so numbers, spac
 
 ## 🧰 The brillQ family
 
-Ten small tools for people who build with AI agents. Each works on its own, has no dependencies and shows its result as a picture.
+Ten small tools by [brillQ](https://brillq.today) for people who build with AI agents. Each works on its own, has no dependencies and shows its result as a picture.
 
 | | |
 |---|---|
