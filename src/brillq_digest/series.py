@@ -22,6 +22,7 @@ from .load import (
     read_columns,
     spacing,
     timestamp,
+    written_days,
     zone,
 )
 from .notation import Numbers, is_missing
@@ -893,22 +894,25 @@ def render_series(profile: dict[str, Any], budget: int = 500, *, tokens: Tokens 
 
 
 def render_several(profiles: Sequence[dict[str, Any]], budget: int = 800, columns: Columns | None = None, *,
-                   tokens: Tokens = ESTIMATE) -> str:
+                   others: Sequence[str] = (), tokens: Tokens = ESTIMATE) -> str:
     """Several series in one budget. Those that it has no room for are named. ``columns`` is the table that they
-    come from: what it says next to its rows is told first."""
-    return fitted(lambda room: _all_told(profiles, room, columns), budget, tokens)
+    come from: what it says next to its rows is told first. ``others`` are its columns that are no series."""
+    return fitted(lambda room: _all_told(profiles, room, columns, others), budget, tokens)
 
 
-def _all_told(profiles: Sequence[dict[str, Any]], budget: float, columns: Columns | None) -> str:
+def _all_told(profiles: Sequence[dict[str, Any]], budget: float, columns: Columns | None, others: Sequence[str]) -> str:
+    left = name_some(list(call(others).values()), 0.1 * budget) or f"{counted(len(others), 'column')}"
+    left = f"Not numeric: {left}." if others else ""
     if not profiles:
-        return "No numeric columns to describe."
-    begin = ["\n".join(outside(columns.beside, columns.comment, 0.12 * budget))] if isinstance(columns, Table) else []
+        shortest = "No numeric columns to describe."
+        return f"{shortest} {left}" if left and most_tokens(f"{shortest} {left}") <= budget else shortest
+    begin = ["\n".join([*filter(None, [columns.remark]), *outside(columns.beside, columns.comment, 0.12 * budget)])] if isinstance(columns, Table) else []
     names = call(p["name"] for p in profiles)
     fitting = max(1, min(len(profiles), int(budget) // LEAST))
     rest = [names[str(p["name"])] for p in profiles[fitting:]]
     more = f"{len(rest)} more columns"
     listed = name_some(rest, 0.1 * budget)
-    end = [f"{more}: {listed}" if listed else f"{more}."] if rest else []
+    end = [*([f"{more}: {listed}" if listed else f"{more}."] if rest else []), *([left] if left else [])]
     begin = [text for text in begin if text]
     share = (budget - sum(most_tokens(text) + 2 for text in begin + end) - 2 * (fitting - 1)) // fitting
     return "\n\n".join([*begin, *(_told(p, share, names[str(p["name"])]) for p in profiles[:fitting]), *end])
@@ -924,8 +928,10 @@ def digest_series(values: Sequence[Any], times: Sequence[Any] | None = None, *, 
     return render_series(profile, budget, tokens=tokens)
 
 
-def numeric_columns(numbers: Mapping[str, Numbers], time_column: str | None = None) -> list[str]:
-    return [name for name, read in numbers.items() if name != time_column and read.share >= 0.95]
+def numeric_columns(columns: Columns, numbers: Mapping[str, Numbers], time_column: str | None = None) -> tuple[list[str], list[str]]:
+    """The columns of a table that can be told as series, and the others, without the one that holds the times."""
+    series = [name for name, read in numbers.items() if name != time_column and read.numeric and not written_days(columns[name], read)]
+    return series, [name for name in numbers if name != time_column and name not in series]
 
 
 def digest_table_series(data: Any, time_column: str, value_columns: Sequence[str] | None = None,
@@ -938,6 +944,6 @@ def digest_table_series(data: Any, time_column: str, value_columns: Sequence[str
         if name not in columns:
             raise KeyError(f"no column {name!r}")
     times, numbers, order = columns[time_column], read_columns(columns, decimal), day_order(columns) if day_first is None else day_first
-    names = list(value_columns) if value_columns else numeric_columns(numbers, time_column)
+    names, others = (value_columns, []) if value_columns else numeric_columns(columns, numbers, time_column)
     profiles = [profile_series(numbers[name], times, name=name, sensitivity=sensitivity, day_first=order) for name in names]
-    return render_several(profiles, budget, columns, tokens=tokens)
+    return render_several(profiles, budget, columns, others=others, tokens=tokens)

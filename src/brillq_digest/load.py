@@ -9,25 +9,33 @@ import itertools
 import json
 import re
 import sys
+import threading
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from .notation import ENOUGH, Numbers, is_missing, no_value, plain_number, read_numbers, unit_of
+from .notation import Numbers, is_missing, no_value, plain_number, read_numbers, unit_of
 
 TRUE = {"true", "yes", "y", "t", "tak"}
-FALSE = {"false", "no", "n", "f", "nie"}
+_PAIRS = ({"yes", "no"}, {"y", "n"}, {"t", "f"}, {"tak", "nie"})
 _CLOCK = r"(\d{1,2}):(\d\d)(?::(\d\d)(?:[.,](\d+))?)?\s*([ap]\.?m\.?)?\s*(z|utc|[+-]\d\d(?::?\d\d)?)?"
 _DATE = re.compile(rf"(\d{{1,4}})([-./])(\d{{1,2}})\2(\d{{1,4}})(?:(?:t|,?\s+){_CLOCK})?", re.I)
-_COMPACT = re.compile(r"(\d{4})(\d\d)(\d\d)(?:t(\d\d):?(\d\d)(?::?(\d\d)(?:[.,](\d+))?)?(z|[+-]\d\d(?::?\d\d)?)?)?", re.I)
+_COMPACT = re.compile(r"(\d{4})(\d\d)(\d\d)(?:t?(\d\d):?(\d\d)(?::?(\d\d)(?:[.,](\d+))?)?(z|[+-]\d\d(?::?\d\d)?)?)?", re.I)
 _MONTH = re.compile(r"((?:1[5-9]|2[0-2])\d\d)[-/](0[1-9]|1[0-2])")
 _VISIBLE = re.compile(r"\S")
 _WEEK = re.compile(r"(\d{4})-?W(\d\d)(?:-?(\d))?", re.I)
 _JSON = re.compile(r"\s*(?:\[\s*[\[{]|\{\s*[\"}])")  # no header of a CSV file begins like this
 _DAY_MONTH = re.compile(r"(\d{1,2})([-/])(\d{1,2})\2\d{4}\b")
+_DAY = re.compile(r"\s*((?:19|20)\d\d(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:(?:[01]\d|2[0-3])[0-5]\d(?:[0-5]\d)?)?)(?:\.0)?\s*")
+_SEP = re.compile(r'"?sep=(.)"?[,;\t|]*\n', re.I)  # tells Excel how to split the file
+_FIELDS = threading.Lock()  # how long a field may be is a setting of the whole process
+MOST_CELLS = 5_000_000  # of a table that holds hardly anything
+NUMBERED = "The first line holds values, not names: the columns are numbered."
+COULD_BE_VALUES = "The first line is read as the names, and could be values."
 
 Columns = dict[str, list[Any]]
 Field = tuple[Any, ...]  # the keys that lead to a value: ("customer", "city")
@@ -35,13 +43,14 @@ Field = tuple[Any, ...]  # the keys that lead to a value: ("customer", "city")
 
 class Table(Columns):
     """Columns by name, and what the data says outside of its rows: ``beside`` holds the fields that an answer in
-    JSON has next to its one list of rows, ``comment`` the lines that stand above the header of a CSV file and
-    ``units`` the line of units below it."""
+    JSON has next to its one list of rows, ``comment`` the lines that stand above the header of a CSV file,
+    ``units`` the line of units below it and ``remark`` what to say when the names are none or could be values."""
 
     def __init__(self, columns: Columns, *, beside: Mapping[str, Any] | None = None, comment: str = "",
-                 units: Mapping[str, str] | None = None, delimiter: str = "") -> None:
+                 units: Mapping[str, str] | None = None, delimiter: str = "", remark: str = "") -> None:
         super().__init__(columns)
         self.beside, self.comment, self.units, self.delimiter = dict(beside or {}), comment, dict(units or {}), delimiter
+        self.remark = remark
 
 
 def load_table(data: Any, *, delimiter: str | None = None) -> Columns:
@@ -63,15 +72,19 @@ def load_table(data: Any, *, delimiter: str | None = None) -> Columns:
         return _distinct((name, list(value) if _is_column(value) else [_cell(value)]) for name, value in data.items())
     if isinstance(data, Path) or (isinstance(data, str) and _is_path(data)):
         return parse_text(decode(Path(data).read_bytes()), delimiter)
-    if isinstance(data, str):
-        return parse_text(data, delimiter)
+    if hasattr(data, "read"):  # an open file
+        data = data.read()
+    if isinstance(data, (str, bytes, bytearray)):
+        return parse_text(data if isinstance(data, str) else decode(bytes(data)), delimiter)
     rows = list(data)
     if not rows:
         return {}
-    if isinstance(rows[0], Mapping):
+    if all(isinstance(row, Mapping) for row in rows):
         return _from_objects(rows)
-    if isinstance(rows[0], (list, tuple)):
-        return _columns(rows[0], rows[1:])
+    if all(isinstance(row, (list, tuple)) for row in rows):
+        return _from_lists(rows)
+    if any(isinstance(row, (Mapping, list, tuple)) for row in rows):
+        raise ValueError("the rows are neither all objects nor all lists")
     return {"value": rows}
 
 
@@ -106,13 +119,60 @@ def _free_names(taken: set[str]) -> Callable[[str], str]:
 
 def _from_objects(rows: Sequence[Mapping[Any, Any]]) -> Columns:
     """Columns of a list of objects. Fields of objects inside them get names such as ``customer.city``."""
-    flat = [_fields(row) for row in rows]
+    try:
+        flat = [_fields(row) for row in rows]
+    except RecursionError:
+        raise ValueError("the objects are nested too deeply") from None
     fields = dict.fromkeys(field for row in flat for field in row)
+    check_size(len(flat), len(fields), sum(map(len, flat)))
     inner = {field[:depth] for field in fields for depth in range(1, len(field))}
     for field in inner & fields.keys():  # {} in some rows and an object with fields in others holds no value
         if all(row.get(field) in (None, "{}") for row in flat):
             del fields[field]
     return {name: [row.get(field) for row in flat] for field, name in _field_names(fields).items()}
+
+
+def check_size(rows: int, columns: int, cells: int) -> None:
+    """Rows that each have columns of their own would fill the memory with empty cells."""
+    if rows * columns > MOST_CELLS and cells < rows * columns / 200:
+        raise ValueError(f"this is no table: {rows:,} rows x {columns:,} columns, and not even 1 cell in 200 holds a value")
+
+
+def _from_lists(rows: Sequence[Sequence[Any]], **about: Any) -> Table:
+    """Columns of rows whose first one holds their names, unless it holds values as the others do."""
+    bare = _without_names(rows)
+    columns = _columns((), rows) if bare else _columns(rows[0], rows[1:])
+    return Table(columns, remark=NUMBERED if bare else COULD_BE_VALUES if bare is None else "", **about)
+
+
+def _without_names(rows: Sequence[Sequence[Any]]) -> bool | None:
+    """Whether the first row holds values: numbers above numbers and dates above dates, where names would be words.
+    None when it can be both, as 1, 2, 5 or 0.25, 0.5, 0.75. Words above words tell nothing, and are names."""
+    first, below = rows[0], rows[1:51]
+    if not any(isinstance(cell, str) for cell in first):
+        return True
+    found: list[float] = []
+    for at, cell in enumerate(first[:200]):
+        column = [row[at] for row in below if at < len(row) and not is_missing(row[at])]
+        if is_missing(cell):
+            if column:
+                return False
+            continue
+        number, dated = read_numbers([cell]).values[0], datetimes([cell])[1] == 1
+        others, like = [value for value in read_numbers(column).values if value is not None], datetimes(column or [cell])[1] >= 0.5
+        if like != dated or (column and (2 * len(others) >= len(column)) != (number is not None)):
+            return False
+        if dated:
+            return True
+        if number is not None:
+            if 1900 <= number <= 2100 and number.is_integer() and others and not 1900 <= sorted(others)[len(others) // 2] <= 2100:
+                return False  # a year above numbers that are none
+            found.append(number)
+    if not found:
+        return False
+    steps = {round(after - before, 9) for before, after in itertools.pairwise(found)}
+    could = min(steps, default=1) > 0 and (all(number.is_integer() for number in found) or (len(found) > 2 and len(steps) == 1))
+    return None if could and all(isinstance(cell, str) for cell in first) else True
 
 
 def _fields(row: Mapping[Any, Any], above: Field = ()) -> dict[Field, Any]:
@@ -132,14 +192,15 @@ def _field_names(fields: Iterable[Field]) -> dict[Field, str]:
     sharing: dict[str, list[Field]] = {}
     for field in fields:
         sharing.setdefault(".".join(map(str, field)), []).append(field)
-    free = _free_names(set(sharing))
+    free, given = _free_names(set(sharing)), set[str]()
     names: dict[Field, str] = {}
     for plain, same in sharing.items():
         same.sort(key=lambda field: (-len(field), [(type(key).__name__, str(key)) for key in field]))
         for at, field in enumerate(same):
             marked = ".".join(json.dumps(str(key), ensure_ascii=False) if "." in str(key) else str(key) for key in field)
             name = marked if len(same) > 1 else plain
-            names[field] = free(name) if name in names.values() or (at and name in sharing) else name
+            names[field] = free(name) if name in given or (at and name in sharing) else name
+            given.add(names[field])
     return names
 
 
@@ -215,9 +276,7 @@ def _json_columns(values: list[Any]) -> Columns:
     if all(isinstance(row, dict) for row in rows):
         return _from_objects(rows)
     if all(isinstance(row, list) for row in rows):
-        named = all(isinstance(name, str) for name in rows[0])
-        cells = [[_cell(value) for value in row] for row in rows]
-        return _columns(cells[0], cells[1:]) if named else _columns([], cells)
+        return _from_lists([[_cell(value) for value in row] for row in rows])
     if any(isinstance(row, (dict, list)) for row in rows):
         raise ValueError("the JSON text is no table: its rows are neither all objects nor all lists")
     return {"value": rows}
@@ -237,6 +296,8 @@ def _above_header(text: str, delimiter: str | None) -> int:
     marks = [mark for mark in delimiter or ",;\t|" if mark in below]
     if not comment or not marks:
         return 0
+    if comment[1:2] in marks and comment.strip("# " + "".join(marks)):  # the first column is called #
+        return above
     if any(comment.count(mark) == below.count(mark) for mark in marks) and (
             comment[1:2] != " " or any(plain_number(field) is not None for field in re.split(r"[,;\t|]", below))):
         return above
@@ -245,49 +306,90 @@ def _above_header(text: str, delimiter: str | None) -> int:
 
 def _delimiter(text: str) -> str:
     """The delimiter that splits the header and splits the rows after it into as many fields. A header
-    that none of them splits means one column, whose values may hold a comma."""
+    that none of them splits means one column, whose values may hold a comma. Where commas do it no better than another
+    one, they stand in the numbers."""
     sample = text[:20000]
     best = (0.0, 0, "\x1f")
-    for candidate in ",;\t|":
+    for candidate in ";\t|,":
         rows = [row for row in csv.reader(io.StringIO(sample), delimiter=candidate, skipinitialspace=True) if row]
         if len(sample) < len(text) and len(rows) > 1:
             rows.pop()  # cut in the middle
         fields = len(rows[0]) if rows else 0
         if fields > 1:
             share = sum(1 for row in rows if len(row) == fields) / len(rows)
-            if (share, fields) > best[:2]:
+            if share > best[0] or ((share, fields) > best[:2] and candidate != ","):
                 best = (share, fields, candidate)
     return best[2]
+
+
+def _below_titles(text: str, delimiter: str | None) -> tuple[int, str | None]:
+    """Where the header begins below the title of an exported table, and the delimiter. Lines are a title when they hold
+    fewer cells than those below, which begin with names above columns of numbers or dates, or after an empty line."""
+    lines = text[:20000].split("\n")[:None if len(text) <= 20000 else -1]
+    best: tuple[int, bool, int, str | None] = (0, True, 0, delimiter)  # how many such columns, whether they begin in the first line
+    for mark in delimiter or ",;\t|":
+        reader, rows, starts = csv.reader([line + "\n" for line in lines], delimiter=mark, skipinitialspace=True), [], [0]
+        for row in itertools.islice(reader, 100):
+            rows.append(["" if is_missing(cell) else cell.strip() for cell in row])
+            starts.append(reader.line_num)
+        filled = [max((at for at, cell in enumerate(row, 1) if cell), default=0) for row in rows]
+        usual = max(Counter(filled).items(), key=lambda item: (item[1], item[0]), default=(0, 0))[0]
+        head = next((at for at, cells in enumerate(filled) if cells >= usual), 0)
+        body = [row for row, cells in zip(rows[head + 1:], filled[head + 1:]) if cells]
+        if usual < 2 or len(body) < 2 or sum(len(row) >= usual for row in body) < 0.9 * len(body):
+            continue
+        names = rows[head][:filled[head]]
+        if all(names) and _without_names([names, *body]) is False:
+            columns = [[row[at] for row in body if at < len(row)] for at in range(len(names))]
+            typed = sum(read_numbers(column).numeric or datetimes(column)[1] >= 0.95 for column in columns)
+            typed = typed or int(not all(line.strip(f" {mark}") for line in lines[:starts[head] + 1]))
+            best = max(best, (typed, not head, sum(len(line) + 1 for line in lines[:starts[head]]), mark), key=lambda found: found[:2])
+    return (0, delimiter) if best[1] else best[2:]
+
+
+@contextmanager
+def _long_fields(text: str) -> Iterator[None]:
+    """Long texts are data, not an error."""
+    with _FIELDS:
+        limit = csv.field_size_limit()
+        csv.field_size_limit(max(limit, min(len(text) + 1, sys.maxsize, 2**31 - 1)))
+        try:
+            yield
+        finally:
+            csv.field_size_limit(limit)
 
 
 def parse_csv(text: str, delimiter: str | None = None) -> Columns:
     """Columns of a CSV text; the delimiter is found when it is not given."""
     whole = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
-    begin = _above_header(whole, delimiter)
-    text, comment = whole[begin:], "; ".join(filter(None, (line.strip("# \t").rstrip(".") for line in whole[:begin].split("\n"))))
-    limit = csv.field_size_limit(min(sys.maxsize, 2**31 - 1))  # long texts are data, not an error
-    try:
+    told = _SEP.match(whole)
+    top, delimiter = (told.end(), delimiter or told[1]) if told else (0, delimiter)
+    begin = top + _above_header(whole[top:], delimiter)
+    with _long_fields(whole):
+        below, delimiter = _below_titles(whole[begin:], delimiter)
+        begin += below
+        text = whole[begin:]
         delimiter = delimiter or _delimiter(text)
         rows = [row for row in csv.reader(io.StringIO(text), delimiter=delimiter, skipinitialspace=True) if row]
         if rows and len(rows[0]) > 1:  # a line of spaces is an empty line too
             rows = [row for row in rows if len(row) > 1 or row[0].strip()]
         if rows and "\n" in rows[-1][-1]:
             _check_quotes(text, delimiter, rows[-1][-1], whole.count("\n", 0, begin))
-    finally:
-        csv.field_size_limit(limit)
-    columns = _columns(rows[0], rows[1:]) if rows else {}
+    comment = "; ".join(filter(None, (line.strip("# \t" + delimiter).rstrip(".") for line in whole[top:begin].split("\n"))))
+    columns = _from_lists(rows) if rows else Table({})
     units = _units(columns)
-    return Table({name: values[1:] for name, values in columns.items()} if units else columns, comment=comment, units=units, delimiter=delimiter)
+    return Table({name: values[1:] for name, values in columns.items()} if units else columns, comment=comment, units=units,
+                 delimiter=delimiter, remark=columns.remark)
 
 
 def _units(columns: Columns) -> dict[str, str]:
     """The units in the first row, as the files of measuring devices have them below the header: every cell of it
-    holds a unit, or nothing, and below the units stand numbers."""
+    holds a unit, or nothing, and below the units stand numbers. One letter alone, as A below "grade", is a value."""
     first = {name: values[0] for name, values in columns.items() if len(values) > 2}
     units = {name: unit for name, cell in first.items() if (unit := unit_of(cell))}
-    fine = units and all(name in units or no_value(cell) for name, cell in first.items())
+    fine = (len(columns) > 1 or len("".join(units.values())) > 1) and all(name in units or no_value(cell) for name, cell in first.items())
     numeric = [name for name in units if units[name] != "UTC"] if fine else []
-    return units if numeric and all(read_numbers(columns[name][1:]).share >= 0.95 for name in numeric) else {}
+    return units if numeric and all(read_numbers(columns[name][1:]).numeric for name in numeric) else {}
 
 
 def _check_quotes(text: str, delimiter: str, last: str, above: int) -> None:
@@ -308,6 +410,7 @@ def _columns(header: Sequence[Any], body: Iterable[Sequence[Any]]) -> Columns:
     for row in rows:
         if len(row) > width and any(not is_missing(v) for v in row[width:]):
             width = len(row)
+    check_size(len(rows), width, sum(map(len, rows)))
     names = ["" if name is None else str(name).strip() for name in header] + [""] * (width - len(header))
     return _distinct((name or f"column_{i + 1}", [row[i] if i < len(row) else None for row in rows])
                      for i, name in enumerate(names))
@@ -326,10 +429,17 @@ def read_columns(columns: Columns, decimal: str | None = None) -> dict[str, Numb
         raise ValueError(f"the decimal mark is '.' or ',', not {decimal!r}")
     likely = "," if getattr(columns, "delimiter", "") == ";" else ""  # which files have where the comma is the decimal mark
     found = {name: read_numbers(values, decimal or "", likely) for name, values in columns.items()}
-    marks = {read.mark for read in found.values() if read.mark and read.share >= ENOUGH and not read.doubt}
+    clear = [read for read in found.values() if read.mark and read.numeric and not read.doubt]
+    marks = {read.mark for read in clear if not read.by_size} or {read.mark for read in clear}
     if len(marks) == 1:
         usual = marks.pop()
-        found |= {name: read_numbers(columns[name], usual) for name, read in found.items() if read.doubt}
+        for name, read in found.items():
+            if read.doubt or (read.by_size and read.mark != usual):
+                found[name] = read_numbers(columns[name], usual)
+                if read.by_size and read.mark != usual:  # the table says one thing, and the size of the numbers another
+                    found[name] = replace(found[name], doubt=next(
+                        ((str(text).strip(), now, before) for text, now, before in zip(columns[name], found[name].values, read.values)
+                         if now is not None and before is not None and now != before), None))
     if isinstance(columns, Table):
         found |= {name: replace(found[name], unit=unit) for name, unit in columns.units.items() if not found[name].unit}
     return found
@@ -494,11 +604,26 @@ def spacing(moments: Sequence[datetime]) -> Spacing | None:
 
 
 def booleans(values: Iterable[Any]) -> bool:
-    """True when every present value is a yes/no value."""
-    present = [v for v in values if not is_missing(v)]
-    if not present:
-        return False
-    if all(isinstance(v, bool) for v in present):
-        return True
-    texts = {str(v).strip().lower() for v in present}
-    return len(texts) <= 2 and all(t in TRUE or t in FALSE for t in texts)
+    """True when every present value says yes or no: true and false, or both words of a pair such as yes and no or Y
+    and N. T and N may be day and night, and NO alone is Norway."""
+    texts = set[str]()
+    for value in values:
+        if not is_missing(value):
+            texts.add(str(value).strip().lower())
+            if len(texts) > 2:
+                return False
+    return bool(texts) and (texts <= {"true", "false"} or texts in _PAIRS)
+
+
+def written_days(values: Sequence[Any], numbers: Numbers) -> list[str | None] | None:
+    """The values of a column in which every number is a day, written as 20250304 or with its time as 202503041530, for
+    :func:`datetimes`. A population of 20,011,115 is none."""
+    if not numbers.numeric or numbers.unit:
+        return None
+    days: list[str | None] = []
+    for value, number in zip(values, numbers.values):
+        day = None if number is None else _DAY.fullmatch(str(value))
+        if number is not None and not day:
+            return None
+        days.append(day and day[1])
+    return days if all(map(to_datetime, {day for day in days if day})) else None

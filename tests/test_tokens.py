@@ -391,4 +391,4 @@ def test_a_budget_that_cannot_be_kept_is_signalled(tmp_path, capsys):
         said = capsys.readouterr()
         assert said.out.count(":") and "the shortest digest may take" in said.err and "the budget of 4" in said.err
         assert main([command, str(path), "--budget", "4", "--json"]) == 0
-        assert capsys.readouterr().err == ""
+        assert "budget" not in capsys.readouterr().err

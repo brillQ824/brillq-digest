@@ -5,8 +5,10 @@ from __future__ import annotations
 import itertools
 import math
 from collections import Counter
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import replace
 from datetime import datetime
+from hashlib import blake2b
 from typing import Any
 
 from .load import (
@@ -14,6 +16,7 @@ from .load import (
     Columns,
     Table,
     booleans,
+    check_size,
     datetimes,
     day_order,
     label,
@@ -22,6 +25,7 @@ from .load import (
     read_columns,
     spacing,
     timestamp,
+    written_days,
     zone,
 )
 from .notation import Numbers, is_missing, read_numbers
@@ -97,11 +101,12 @@ def profile_column(name: str, raw: list[Any], numbers: Numbers | None = None, da
     distinct = len({str(v) for v in present})
     info: dict[str, Any] = {"name": name, "rows": len(raw), "missing": len(raw) - len(present), "distinct": distinct}
     numbers = numbers or read_numbers(raw)
-    if numbers.share >= 0.95 and not booleans(present):
+    days = written_days(raw, numbers)
+    if numbers.numeric and not days:
         read = [v for v in numbers.values if v is not None]
         values = [v for v in read if not math.isinf(v)]
         info["infinite"] = len(read) - len(values)
-        info["bad"] = len(present) - len(read)
+        info["bad"], info["bad_example"] = len(present) - len(read), _most_common(numbers.others)
         if not values:
             info["kind"] = "infinite"
             return info
@@ -110,16 +115,19 @@ def profile_column(name: str, raw: list[Any], numbers: Numbers | None = None, da
         info.update(_numeric_summary(values))
         if distinct <= 6:
             info["values"] = [(value, count / len(values)) for value, count in sorted(Counter(values).items())]
-        if (info["integer"] and distinct == len(present) and len(present) > 20 and not numbers.unit
-                and all(b > a for a, b in itertools.pairwise(values))):
-            info["kind"] = "id"
+        if info["integer"] and distinct == len(present) and len(present) > 20 and not numbers.unit:
+            info["identifier"] = _may_be_names(values)
+            if info["identifier"] == "surely":
+                info["kind"] = "id"
         return info
-    dates, share = datetimes(raw, day_first)
+    dates, share = datetimes(days or raw, day_first)
     if share >= 0.95:
         moments = sorted((d for d in dates if d is not None), key=timestamp)
         info["kind"] = "datetime"
         info["min"], info["max"] = moments[0], moments[-1]
+        info["written_as"] = next(filter(None, days), "") if days else ""
         info["bad"], info["unclear"] = len(present) - len(moments), open_date(present) if day_first is None else None
+        info["bad_example"] = _most_common(Counter(str(v) for v, d in zip(raw, dates) if d is None and not is_missing(v)))
         steps = spacing(moments) if len(moments) > 2 else None
         if steps:
             info["step_seconds"], info["regular"], info["gaps"] = steps.step, steps.regular, steps.gaps
@@ -144,12 +152,39 @@ def profile_column(name: str, raw: list[Any], numbers: Numbers | None = None, da
     info["length_median"] = quantile(lengths, 0.5)
     info["length_max"] = lengths[-1]
     info["examples"] = [t[:60] for t, _ in counts.most_common(3)]
+    info["number_share"] = numbers.share
     return info
+
+
+def _most_common(texts: Mapping[str, int]) -> str:
+    return max(texts, key=lambda text: texts[text], default="")
+
+
+def _may_be_names(values: Sequence[float]) -> str:
+    """Whether whole numbers that never repeat name the rows. Surely when they only go up, or when they stand in no
+    order and so close to each other that some of as many measured ones would be equal. Perhaps when they are as close in
+    some order, or all have the same number of digits, as customer numbers do."""
+    up = sum(b > a for a, b in itertools.pairwise(values)) / (len(values) - 1)
+    close = len(values) ** 2 >= 16 * (max(values) - min(values) + 1)
+    if up == 1 or (close and 0.25 < up < 0.75):
+        return "surely"
+    return "perhaps" if close or (min(values) >= 1000 and len({len(f"{value:.0f}") for value in values}) == 1) else "no"
+
+
+def _without_noise(numbers: Numbers) -> Numbers:
+    """The numbers of a column, with 0.1 + 0.2 and 0.3 as one value: what differs after the thirteenth digit is rounding."""
+    levels = {value for value in numbers.values if value is not None and not value.is_integer()}
+    if len(levels) > 1000:
+        return numbers
+    plain = {value: float(f"{value:.13g}") for value in levels if not math.isinf(value)}
+    if len(set(plain.values())) == len(plain):
+        return numbers
+    return replace(numbers, values=[value if value is None else plain.get(value, value) for value in numbers.values])
 
 
 def _decimal_comma(numbers: Iterable[Numbers]) -> tuple[str, float] | None:
     """A number with a decimal comma as the table writes it, the one that shows most, and what it means."""
-    written = [read.example for read in numbers if read.mark == "," and read.example and read.share >= 0.95 and not read.doubt]
+    written = [read.example for read in numbers if read.mark == "," and read.example and read.numeric and not read.doubt]
     example = max(written, key=len, default="")
     return (example, read_numbers([example], ",").values[0] or 0.0) if example else None
 
@@ -159,11 +194,14 @@ def profile_table(data: Any, *, max_correlations: int = 5, max_groups: int = 3, 
     """Machine-readable profile of a table. For columns that can be read either way, ``decimal`` is the mark before
     the decimals, "." or ",", and ``day_first`` the order in dates such as 01/02/2026."""
     columns: Columns = load_table(data)
-    said = {"beside": columns.beside, "comment": columns.comment} if isinstance(columns, Table) else {"beside": {}, "comment": ""}
+    about = columns if isinstance(columns, Table) else Table({})
+    said = {"beside": about.beside, "comment": about.comment, "remark": about.remark}
     if not columns:
         return {"rows": 0, "columns": [], **said}
     rows = max(len(v) for v in columns.values())
+    check_size(rows, len(columns), sum(len(v) for v in columns.values()))
     numbers, order = read_columns(columns, decimal), day_order(columns) if day_first is None else day_first
+    numbers = {name: _without_noise(read) for name, read in numbers.items()}
     infos = [profile_column(name, values + [None] * (rows - len(values)), numbers[name], order) for name, values in columns.items()]
     numeric = {i["name"]: numbers[i["name"]].finite for i in infos if i["kind"] == "numeric"}
     correlations = []
@@ -188,12 +226,13 @@ def profile_table(data: Any, *, max_correlations: int = 5, max_groups: int = 3, 
     categorical = {i["name"]: i["kind"] == "categorical" for i in infos
                    if i["kind"] in ("categorical", "boolean") and 2 <= i["distinct"] <= 12}
     for cat, words in categorical.items():
+        members = [(at, str(group)) for at, group in enumerate(columns[cat]) if not is_missing(group, among_words=words)]
         for num, values in numeric.items():
             buckets: dict[str, list[float]] = {}
-            for group, value in zip(columns[cat], values):
-                if value is None or is_missing(group, among_words=words):
-                    continue
-                buckets.setdefault(str(group), []).append(value)
+            for at, group in members:
+                value = values[at] if at < len(values) else None
+                if value is not None:
+                    buckets.setdefault(group, []).append(value)
             if len(buckets) < 2 or sum(map(len, buckets.values())) < 10:
                 continue
             eta2, beyond_chance = explained(list(buckets.values()))
@@ -201,9 +240,8 @@ def profile_table(data: Any, *, max_correlations: int = 5, max_groups: int = 3, 
                 means = sorted(((group, mean(b), len(b)) for group, b in buckets.items()), key=lambda x: -x[1])
                 groups.append({"by": cat, "value": num, "eta2": eta2, "means": means})
     groups.sort(key=lambda g: -g["eta2"])
-    signature = Counter(tuple(str(columns[name][i]) if i < len(columns[name]) else "" for name in columns)
-                        for i in range(rows))
-    duplicates = sum(count - 1 for count in signature.values() if count > 1)
+    alike = Counter(_fingerprint(values[at] if at < len(values) else "" for values in columns.values()) for at in range(rows))
+    duplicates = sum(count - 1 for count in alike.values())
     examples = _examples(columns, infos, numeric, rows)
     return {
         "rows": rows,
@@ -216,6 +254,11 @@ def profile_table(data: Any, *, max_correlations: int = 5, max_groups: int = 3, 
         "groups": groups[:max_groups],
         "examples": examples,
     }
+
+
+def _fingerprint(row: Iterable[Any]) -> bytes:
+    """Stands for a row, and takes less memory than its texts."""
+    return blake2b(repr([str(value) for value in row]).encode(), digest_size=16).digest()
 
 
 def _examples(columns: Columns, infos: list[dict[str, Any]], numbers: dict[str, list[float | None]],
@@ -287,6 +330,11 @@ def _notation(profile: dict[str, Any], names: dict[str, str], room: float) -> li
     return lines
 
 
+def _bad(info: dict[str, Any], what: str) -> str:
+    """How many cells of a column are not what the others are, and the most common of them."""
+    return (f"1 not a {what}" if info["bad"] == 1 else f"{info['bad']} not {what}s") + f', e.g. "{_short(info["bad_example"], 30)}"'
+
+
 def column_line(info: dict[str, Any], name: str | None = None) -> str:
     """One column in one line. ``name`` is what the digest calls it, if not by its own name."""
     name, kind = shorten(info["name"]) if name is None else name, info["kind"]
@@ -314,12 +362,14 @@ def column_line(info: dict[str, Any], name: str | None = None) -> str:
         if info["infinite"]:
             extra.append(f"{info['infinite']} infinite")
         if info["bad"]:
-            extra.append("1 not a number" if info["bad"] == 1 else f"{info['bad']} not numbers")
+            extra.append(_bad(info, "number"))
         extra += [f"{count} converted from {unit or 'plain numbers'}" for unit, count in info["converted"].items()]
         if info["bracketed"]:
             extra.append(f"{info['bracketed']} in parentheses, read as negative")
         if info["two_ways"]:
             extra.append(f"written in two ways, as {' and '.join(info['two_ways'])}")
+        if info.get("identifier") == "perhaps":
+            extra.append("all different")
         unit = ("integer" if info["integer"] else "numeric") + f", {info['unit']}" * bool(info["unit"])
         return f"- {name} ({unit}{missing}): {', '.join(parts)}" + (f"; {', '.join(extra)}" if extra else "")
     if kind == "categorical":
@@ -337,8 +387,9 @@ def column_line(info: dict[str, Any], name: str | None = None) -> str:
             if info.get("gaps"):
                 step += f", {counted(info['gaps'], 'gap')}"
         if info["bad"]:
-            step += "; 1 not a date" if info["bad"] == 1 else f"; {info['bad']} not dates"
-        return f"- {name} (date/time{missing}): {span}{step}"
+            step += f"; {_bad(info, 'date')}"
+        written = f", written as {info['written_as']}" * bool(info["written_as"])
+        return f"- {name} (date/time{written}{missing}): {span}{step}"
     if kind == "boolean":
         return f"- {name} (yes/no{missing}): {_percent(info['true_share'])} yes"
     if kind == "infinite":
@@ -348,7 +399,8 @@ def column_line(info: dict[str, Any], name: str | None = None) -> str:
         return f"- {name} (identifier, {info['distinct']} unique{missing}){span}"
     if kind == "text":
         examples = "; ".join(f'"{_short(e)}"' for e in info["examples"][:2])
-        return f"- {name} (text, {info['distinct']} distinct{missing}, median length {fmt(info['length_median'])}): e.g. {examples}"
+        some = f"; {_percent(info['number_share'])} are numbers" * (0.8 <= info["number_share"] < 0.95)
+        return f"- {name} (text, {info['distinct']} distinct{missing}, median length {fmt(info['length_median'])}): e.g. {examples}{some}"
     return f"- {name} (empty)"
 
 
@@ -408,7 +460,8 @@ def _laid_out(profile: dict[str, Any], budget: float, name: str) -> str:
 
     names = call(info["name"] for info in profile["columns"])
     digits = {info["name"]: info.get("digits", 4) for info in profile["columns"]}
-    for line in (*outside(profile.get("beside", {}), profile.get("comment", ""), 0.12 * budget), *_notation(profile, names, 0.12 * budget)):
+    remark = [profile["remark"]] if profile.get("remark") else []
+    for line in (*remark, *outside(profile.get("beside", {}), profile.get("comment", ""), 0.12 * budget), *_notation(profile, names, 0.12 * budget)):
         add(line, budget)
     above = len(lines)
     skipped = []

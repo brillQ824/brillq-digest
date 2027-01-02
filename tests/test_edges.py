@@ -143,8 +143,8 @@ def test_a_table_of_one_row_and_of_numbers_that_are_missing():
 def test_series_of_several_columns_and_of_none():
     table = {"day": days(30), "up": [float(i) for i in range(30)], "down": [float(-i) for i in range(30)], "word": ["a"] * 30}
     text = digest_table_series(table, "day", budget=2000)
-    assert "up" in text and "down" in text and "word" not in text
-    assert digest_table_series({"day": days(3), "word": ["a"] * 3}, "day") == "No numeric columns to describe."
+    assert "Series up" in text and "Series down" in text and text.endswith("\n\nNot numeric: word.")
+    assert digest_table_series({"day": days(3), "word": ["a"] * 3}, "day") == "No numeric columns to describe. Not numeric: word."
     with pytest.raises(KeyError, match="no column"):
         digest_table_series(table, "nothing")
 

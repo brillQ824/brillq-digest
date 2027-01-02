@@ -492,7 +492,7 @@ def test_times_that_do_not_fit_are_refused():
         profile_series([1, 2], ["spring", "autumn"])
     with pytest.raises(KeyError):
         digest_table_series({"a": [1]}, "t")
-    assert digest_table_series({"t": ["2024-01-01"], "a": ["x"]}, "t") == "No numeric columns to describe."
+    assert digest_table_series({"t": ["2024-01-01"], "a": ["x"]}, "t") == "No numeric columns to describe. Not numeric: a."
     text = digest_series([1, "", 3, 4], ["2024-01-01", "2024-01-02", "2024-01-03", "soon"])
     assert "2 points" in text and "2 rows without a number or a date" in text
 
@@ -505,9 +505,11 @@ def test_cli_series(tmp_path, capsys):
     path.write_text("city,a,b\nX,0,1\nY,0,2\nZ,0,4\nZ,5,4\n", encoding="utf-8")
     assert main(["series", str(path)]) == 0
     out = capsys.readouterr().out
-    assert "Series a" in out and "Series b" in out and "city" not in out
+    assert "Series a" in out and "Series b" in out and out.endswith("\nNot numeric: city.\n")
     assert main(["series", str(path), "--json"]) == 0
-    data = json.loads(capsys.readouterr().out, parse_constant=pytest.fail)
+    out, error = capsys.readouterr()
+    data = json.loads(out, parse_constant=pytest.fail)
+    assert error == "brillq-digest: not numeric: city\n"
     assert [s["name"] for s in data] == ["a", "b"] and data[0]["trend"]["change"] is None
     for wrong in (["--value", "c"], ["--time", "c"], ["--value", "a", "--time", "city"]):
         assert main(["series", str(path), *wrong]) == 2

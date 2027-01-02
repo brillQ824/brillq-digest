@@ -246,7 +246,12 @@ def _column(sheet: Sheet, i: int, r: Reader) -> None:
     if kind == "text":
         length = r.need(rf", median length ({NUMBER})\): e\.g\. ")[1]
         r.number("median length", length, float(np.median(texts.str.len())))
-        r.need(r".*")
+        share = re.search(rf"; ({SHARE}) are numbers$", r.need(r".*")[0])
+        numbers = float((~np.isnan(sheet.aligned(i)[~sheet.missing(i)])).mean())
+        if share:
+            r.share("share of numbers in a text column", share[1], numbers)
+        else:
+            r.note("share of numbers in a text column", "none", f"{numbers:.1%}", numbers < 0.8 or texts.str.fullmatch(r"0\d+").any())
     elif kind == "identifier":
         r.need(r"\)")
         if ends := r.take(r": (-?\d+ to -?\d+)"):
@@ -334,8 +339,19 @@ def _numeric(sheet: Sheet, i: int, kind: str, r: Reader) -> None:
         r.note("direction of skew", skewed[1], f"skewness {skewness:.2f}", skewness > 0 if skewed[1] == "right" else skewness < 0)
     infinite = r.take(r"(\d+) infinite(?:, )?")
     r.count("infinite values", infinite[1] if infinite else "0", len(present) - len(x))
-    odd = r.take(r"(\d+) not (?:a number|numbers)")
-    r.count("values that are not numbers", odd[1] if odd else "0", sheet.rows - int(sheet.missing(i).sum()) - len(present))
+    texts = sheet.texts(i)
+    _odd(r, "number", texts[np.isnan(numbers[~sheet.missing(i)])])
+    if r.take("(?:, )?all different"):
+        r.note("all different", "all different", f"{texts.nunique()} of {len(texts)}", texts.nunique() == len(texts) > 20)
+
+
+def _odd(r: Reader, what: str, others: pd.Series[str]) -> None:
+    """The values of a column that are not what the others are, and the most common of them."""
+    odd = r.take(rf'(\d+) not (?:a {what}|{what}s), e\.g\. "(.*?)"(?=, |$)')
+    r.count(f"values that are not {what}s", odd[1] if odd else "0", len(others))
+    if odd:
+        counts = others.str.split().str.join(" ").value_counts()
+        r.note(f"a value that is not a {what}", odd[2], counts.index[0], counts.get(odd[2], 0) == counts.iloc[0])
 
 
 def _dates(texts: pd.Series[str], r: Reader) -> None:
@@ -351,8 +367,8 @@ def _dates(texts: pd.Series[str], r: Reader) -> None:
                abs(int(repeated[2]) - len(texts) / texts.nunique()) <= 0.5)
     elif step := r.take(r", every (?:(\d+(?:\.\d+)?) )?(second|minute|hour|day|week|month|year)s?( \(irregular\))?(?:, (\d+) gaps?)?"):
         _step(moments.to_numpy("datetime64[us]"), step, r)
-    odd = r.take(r"; (\d+) not (?:a date|dates)")
-    r.count("values that are not dates", odd[1] if odd else "0", len(texts) - len(moments))
+    r.take("; ")
+    _odd(r, "date", texts.drop(moments.index))
 
 
 def _step(moments: np.ndarray[Any, Any], step: re.Match[str], r: Reader) -> None:

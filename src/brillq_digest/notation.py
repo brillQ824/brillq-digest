@@ -5,13 +5,13 @@ from __future__ import annotations
 import math
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 MISSING = {"", "na", "n/a", "nan", "null", "none", "-", "--", "?", "#n/a", "nat"}  # in any spelling
 AS_WRITTEN = {"", "NA", "N/A", "n/a", "#N/A", "NaN", "nan", "NULL", "null", "None", "NaT", "-", "--", "?"}
-ENOUGH = 0.95  # of the values have to be numbers, and to have the same unit
+ENOUGH = 0.95  # of the values have to be numbers, if the others may be names, and to have the same unit
 
 _SPACES = " \u00a0\u2009\u202f"
 _MINUS = "\u2212\u2013-"  # the minus sign, the dash that stands for it and the hyphen
@@ -43,6 +43,8 @@ _NO_UNIT = frozenset(  # July 4 is no 4, in English, German, French and Polish
     ["jan", "january", "januar", "janvier", "feb", "february", "februar", "février", "mar", "march", "märz", "mars", "apr", "april", "avril", "may", "mai", "jun", "june", "juni", "juin", "jul", "july", "juli", "juillet", "aug", "august", "août", "sep", "sept", "september", "septembre", "oct", "october", "okt", "oktober", "octobre", "nov", "november", "novembre", "dec", "december", "dez", "dezember", "décembre", "stycznia", "lutego", "marca", "kwietnia", "maja", "czerwca", "lipca", "sierpnia", "września", "października", "listopada", "grudnia"])
 _DECADE = re.compile(r"1\d\d0s|20\d0s")
 _LAYOUT = re.compile(r"[YyMmDdHhSsTt:/., -]{2,20}")  # of a date: YYYY-MM-DD hh:mm
+_CODE = re.compile(r"\s*\d{2,}E\d+\s*")  # 12E4 names a seat or a part; programs write 1.2E5, 1.2e+05 or 12e4
+_WORD = re.compile(r"\D*|[<>≤≥~#].*", re.DOTALL)  # stands among numbers for one that is not there: ERR, <0.5, #DIV/0!
 
 
 def is_missing(value: Any, among_words: bool = False) -> bool:
@@ -73,10 +75,21 @@ class Numbers:
     converted: dict[str, int] = field(default_factory=dict)  # from which other units, and how many values
     mixed: tuple[str, ...] = ()  # one value in each of two notations, when the column has both
     bracketed: int = 0  # how many stand in parentheses, as negative numbers do in an account
+    by_size: bool = False  # only the size of the numbers tells the mark: 950 next to 1.200 is no 950.000
+    names: bool = False  # whole numbers that surely count nothing, such as the post code 01056
+    others: Mapping[str, int] = field(default_factory=dict)  # what is there and no number, and how often
 
     @property
     def finite(self) -> list[float | None]:
         return [None if v is None or math.isinf(v) else v for v in self.values]
+
+    @property
+    def numeric(self) -> bool:
+        """Whether this is a column of numbers: nearly all of its values are, or most of them, and the others are a few
+        words such as ERR, no names such as 85123A and no values of a scale that ends in J, Q, K and A."""
+        if self.names or self.share <= 0.5 or self.share >= ENOUGH:
+            return not self.names and self.share >= ENOUGH
+        return all(map(_WORD.fullmatch, self.others)) and len(self.others) <= max(3, len(set(self.values)) / 10)
 
 
 @dataclass(frozen=True)
@@ -98,7 +111,7 @@ class _Text:
 
 def plain_number(value: Any) -> float | None:
     """A number as a program writes it."""
-    if isinstance(value, bool):
+    if isinstance(value, bool) or (isinstance(value, str) and _CODE.fullmatch(value)):
         return None
     try:
         return float(value if isinstance(value, (int, float)) else str(value).replace("_", "no number"))
@@ -109,7 +122,7 @@ def plain_number(value: Any) -> float | None:
 
 
 def _taken_apart(text: str, cells: int) -> _Text | None:
-    match = _WRITTEN.fullmatch(text.strip()) if len(text) < 60 and not _DECADE.fullmatch(text.strip()) else None
+    match = _WRITTEN.fullmatch(text.strip()) if len(text) < 60 and not (_DECADE.fullmatch(text.strip()) or _CODE.fullmatch(text)) else None
     after = " ".join((match["after"] or "").split()) if match else ""  # a hard space or two of them say no more than one
     if not match or bool(match["open"]) != bool(match["close"]) or after.rstrip(". ").lower() in _NO_UNIT:
         return None
@@ -198,6 +211,24 @@ def _signed(texts: list[_Text]) -> list[_Text]:
     return texts if account else [part for part in texts if part.minus not in ("last", "()")]
 
 
+def _name_things(numbers: Iterable[float | None], written: Iterable[str]) -> bool:
+    """Whether whole numbers surely only name things: some of them are filled up with zeros in front, as post codes are,
+    or each ends in the check digit of an article number."""
+    texts = {text.strip() for text in written} - {"0"}
+    zeros = [text for text in texts if text[:1] == "0"]
+    if zeros and all(text.isdigit() for text in texts):  # "05" next to "7" is a habit of one who types
+        return min(map(len, texts)) >= min(map(len, zeros)) or 2 * len(zeros) > len(texts)
+    there = (number for number in numbers if number is not None)
+    first = next(there, 0.0)
+    return _has_check_digit(first) and len(rest := {first, *there}) >= 5 and all(map(_has_check_digit, rest))
+
+
+def _has_check_digit(number: float) -> bool:
+    """Whether the last digit is the one that an article number (EAN, UPC, GTIN, ISBN-13) has after the others."""
+    digits = f"{number:.0f}" if 1e7 <= number < 1e14 and number.is_integer() else ""
+    return len(digits) in (8, 12, 13, 14) and sum(int(digit) * (3 if at % 2 else 1) for at, digit in enumerate(reversed(digits))) % 10 == 0
+
+
 def read_numbers(values: Sequence[Any], mark: str = "", likely: str = "") -> Numbers:
     """The numbers of a column. All of its values together tell whether the point or the comma stands before the
     decimals. Where they leave it open, ``mark`` decides. Without it the number is read as ``likely`` says, or as
@@ -209,14 +240,14 @@ def read_numbers(values: Sequence[Any], mark: str = "", likely: str = "") -> Num
     written = Counter(value for value, missing in zip(values, gone) if not missing and isinstance(value, str))
     pointed = [text for text in written if "." in text]
     if read == present and not (pointed and all(_OPEN.fullmatch(text.strip()) for text in pointed)):
-        return Numbers(plain, 1.0 if present else 0.0, mark="." if pointed else "")
+        return Numbers(plain, 1.0 if present else 0.0, mark="." if pointed else "", names=_name_things(plain, written))
     texts = _signed([part for text, cells in written.items() if (part := _taken_apart(text, cells))])
     if not texts:
-        return Numbers(plain, read / present)
+        return Numbers(plain, read / present, others=_others(values, plain, gone))
     bare = sum(number is not None and not isinstance(value, str) for value, number in zip(values, plain))
     unit, times = _unit(texts, bare)
     texts = [part for part in texts if part.unit in times or not (part.point or part.comma)]
-    chosen, doubt = _mark(texts, mark, likely, _is_money(unit))
+    chosen, doubt, by_size = _mark(texts, mark, likely, _is_money(unit))
     known = {part.text: part.comma if chosen == "," else part.point for part in texts}
     mixed: tuple[str, ...] = ()
     enough = ENOUGH * present - bare
@@ -226,7 +257,7 @@ def read_numbers(values: Sequence[Any], mark: str = "", likely: str = "") -> Num
                 next((part.text.strip() for part in clear if part.point is None), ""))
         if all(ways) and sum(part.cells for part in clear) >= enough:
             known, mixed = {part.text: part.comma if part.point is None else part.point for part in clear}, ways
-            chosen, doubt = "", None
+            chosen, doubt, by_size = "", None, False
     used = [part for part in texts if known.get(part.text) is not None]
     converted = Counter[str]()
     for part in used:
@@ -237,11 +268,18 @@ def read_numbers(values: Sequence[Any], mark: str = "", likely: str = "") -> Num
              for value, number in zip(values, plain)]
     example = max((part.text.strip() for part in used[:50] if chosen and chosen in part.digits), key=len, default="")
     bracketed = _cells([part for part in used if part.minus == "()"])
-    return Numbers(found, sum(number is not None for number in found) / present, unit, chosen, example, doubt, dict(converted), mixed, bracketed)
+    return Numbers(found, sum(number is not None for number in found) / present, unit, chosen, example, doubt, dict(converted), mixed, bracketed,
+                   by_size, _name_things(found, [part.text for part in used]), _others(values, found, gone))
 
 
-def _mark(texts: Sequence[_Text], given: str, likely: str, money: bool) -> tuple[str, tuple[str, float, float] | None]:
-    """The decimal mark of a column and, when nothing in it decides, a value that could mean something else."""
+def _others(values: Sequence[Any], found: Sequence[float | None], gone: Sequence[bool]) -> dict[str, int]:
+    """What is there and no number, and how often."""
+    return Counter(" ".join(str(value).split()) for value, number, missing in zip(values, found, gone) if number is None and not missing)
+
+
+def _mark(texts: Sequence[_Text], given: str, likely: str, money: bool) -> tuple[str, tuple[str, float, float] | None, bool]:
+    """The decimal mark of a column, a value that could mean something else when nothing in it decides, and whether only
+    the size of the numbers does."""
     points = [part for part in texts if part.comma is None]  # which can only be read with a point before the decimals
     commas = [part for part in texts if part.point is None]
     unsure = [part for part in texts if part.open]
@@ -250,30 +288,30 @@ def _mark(texts: Sequence[_Text], given: str, likely: str, money: bool) -> tuple
     share = _cells(usual) / max(1, _cells([*clear, *unsure]))
     decided = _cells(points) != _cells(commas) and (bool(usual) or _cells(clear) >= _cells(unsure))
     if decided and (share > 1 - ENOUGH or not usual or any(part.digits[0] == "0" for part in clear)):
-        return chosen, None
+        return chosen, None, False
     separators = {re.sub(r"\d", "", part.digits) for part in unsure}
     comma = separators == {","}
     thousands = "." if comma else ","  # what stands before the decimals when the separator does not
-    if len(separators) == 1 and _groups(texts, unsure, comma, likely):
-        return thousands, None  # and what seemed to decide was a slip: 1,1024 among 9,739 and 703
-    if decided or not unsure or given:
-        return chosen if decided else given if unsure else "", None
-    chosen = likely or "."
-    if money and len(separators) == 1:  # has two decimals, or none
-        chosen = thousands
-        if comma or likely == thousands:
-            return thousands, None
+    by_size = len(separators) == 1 and given in ("", thousands) and _groups(texts, unsure, comma)
+    if by_size and likely in ("", thousands):
+        return thousands, None, True  # and what seemed to decide was a slip: 1,1024 among 9,739 and 703
+    if not by_size and (decided or not unsure or given):
+        return chosen if decided else given if unsure else "", None, False
+    amounts = money and len(separators) == 1  # which mostly have two decimals, or none; but 1,759 € is the price of a litre
+    chosen = thousands if by_size or (amounts and not likely) else likely or "."
     first = unsure[0]
     readings = (first.comma or 0.0, first.point or 0.0)
-    return chosen, (first.text.strip(), *(readings if chosen == "," else readings[::-1]))
+    return chosen, (first.text.strip(), *(readings if chosen == "," else readings[::-1])), by_size
 
 
 def _cells(texts: Sequence[_Text]) -> int:
     return sum(part.cells for part in texts)
 
 
-def _groups(texts: Sequence[_Text], unsure: Sequence[_Text], comma: bool, likely: str) -> bool:
-    """Whether the separator surely stands between thousands, because of the numbers without one."""
-    whole = [len(part.digits) for part in texts if part.digits.isdigit()]
-    rounded = any(part.digits.endswith("0") for part in unsure)  # 950 next to 1.200 is no 950.000
-    return bool(whole) and ((rounded and (comma or max(whole) < 4)) or (comma and likely != "," and len(unsure) > 2))
+def _groups(texts: Sequence[_Text], unsure: Sequence[_Text], comma: bool) -> bool:
+    """Whether the separator surely stands between thousands, because of the numbers without one: 950 next to 1.200 is
+    no 950.000. They have to be far larger than the others would be with decimals: 2 next to 1,819 can be both."""
+    decimal = max(abs((part.comma if comma else part.point) or 0.0) for part in unsure)
+    far = [number for part in texts if part.digits.isdigit() and (number := abs(part.point or 0.0)) >= max(100, 20 * decimal)]
+    rounded = any(part.digits.endswith("0") for part in unsure)
+    return bool(far) and ((rounded and (comma or max(far) < 1000)) or (comma and max(len(unsure), len(far)) > 2))

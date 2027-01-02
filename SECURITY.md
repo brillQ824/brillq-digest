@@ -38,6 +38,7 @@ In every brillQ library also: a report page that runs a script or loads somethin
 These follow from how the library works. They are not vulnerabilities, and the [README](README.md) has more of them; ideas for narrowing them are welcome as ordinary [issues](https://github.com/brillQ-today/brillq-digest/issues).
 
 - **A digest quotes the data**: column names, frequent values, extremes and example rows. Names, addresses and keys in the table end up in it, and so in the prompt. Leave such columns out before.
+- **A table that is nearly empty is refused**, in one line: more than 5 million cells, of which fewer than one in 200 holds a value. Records that each have fields of their own would fill the memory with empty cells.
 - **Text in cells comes from whoever wrote the table.** An instruction hidden in a cell can be among the values that are quoted, so give the digest no more trust than the table.
 
 ## Where the code comes from
